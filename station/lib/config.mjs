@@ -77,11 +77,15 @@ export function loadConfig(overrides = {}) {
   const tools = { ...detected };
   for (const [k, v] of Object.entries(saved.tools || {})) if (v && existsSync(v)) tools[k] = v;
   const cfg = { ...DEFAULTS, ...saved, ...overrides, workDir, tools };
+  // Every capture is kept in the scan archive for good (archive.mjs): on this PC's own SplatStation C:\splats, a
+  // folder to back up; one started with another work folder (--dir, for trying things out) keeps its own inside it.
+  if (!cfg.archiveDir) cfg.archiveDir = win && workDir === DEFAULTS.workDir ? 'C:\\splats' : join(workDir, 'archive');
   cfg.dirs = {
     inbox: join(workDir, 'inbox'),
     jobs: join(workDir, 'jobs'),
     library: join(workDir, 'library'),
     imported: join(workDir, 'inbox', 'imported'),
+    archive: cfg.archiveDir,
   };
   for (const d of Object.values(cfg.dirs)) mkdirSync(d, { recursive: true });
   cfg.file = file;

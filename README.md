@@ -292,9 +292,10 @@ itself instead, tick *Process new captures by themselves* under Defaults.
   storage fills up with scans you've already dealt with. On a scan under *Approved* or *Not approved*, **Free cloud
   copy** deletes its files there and keeps its row: the member keeps their points, their place on the leaderboard
   and the scan in *My scans* (with the reason, if it wasn't approved), and can still remove it themselves. It asks
-  first and says what stays: the row, the splat, and this PC's ZIP of the scan while its job is in History (it
-  says so when this PC has no ZIP, because then the photos are gone for good). What stops working is *Import
-  again*, which then says the cloud copy was freed. Nothing is ever freed by itself, and a scan that isn't
+  first and says what stays: the row, the splat, and this PC's ZIP of the scan, with where it is: the scan archive
+  (`C:\splats`, below), which keeps it for good, or else its job's folder while the job is in History (it says so
+  when this PC has no ZIP, because then the photos are gone for good). What stops working is *Import again*,
+  which then says the cloud copy was freed; to process a freed scan again, drop the archive's ZIP into the inbox. Nothing is ever freed by itself, and a scan that isn't
   reviewed yet can't be freed. *Delete from the club database* is the other thing entirely: the files and the row.
 - **Campus map** (dashboard header, or `/campus.html`, this PC only): every ASU building on a map, coloured by
   how much of its floor area is covered, with the GPS points where scans were made. Click a building for its floors
@@ -405,6 +406,20 @@ taught SplatStation:
   while verifying a pair (`Check failed: cam_rays1_with_jac.size() >= kMinNumSamples`); the same photos pass the
   next time. The pairs already matched are in its database and aren't matched again, so SplatStation tries up to
   three times and the job carries on.
+- **A solve whose laps came apart is solved again from the photos.** Starting from the phone's AR positions,
+  a solve can look perfect (all photos placed, half a pixel of error) and still be wrong: tracking drifts a few
+  centimetres and a degree or two between laps, COLMAP can't join one lap's view of a wall to another's, and each
+  lap gets its own copy of the room. The splat trained on it shows them all at once, doubled and smeared, even from
+  where its own photos were taken ("Tezt7", Nov 2026). SplatStation now checks every AR-pose solve against
+  COLMAP's own matches: of the matches between photos taken minutes apart that show the same things, how many
+  became the same 3-D point (`matchAgreement` in `station/lib/colmap.mjs`). Below 0.3 times the rate for photos
+  taken together, it solves the cameras again from the photos (global mapper), lines that up with the AR positions
+  (metres, level floor, the scan outline), and uses it if it places about as many photos and agrees with itself.
+  On the club's solves so far: Tezt7 1.4% against 55% (re-solved from the photos: all 409 placed, 95% against
+  93%), Left wing low 5.5% against 39% (re-solved: 627 of 629 placed, 91% of the far-apart matches shared); C42
+  (36% / 51%), Next to stair exit (24% / 64%) and Snall (56% / 77%) are left as they were.
+  The re-solve took 10 minutes on Tezt7's 409 photos, on top of the first solve. The job's messages say when it
+  happens and what it found.
 - **If the PC itself stops** (it has, during training, right after Windows logged an NVIDIA driver error): the job
   shows as *interrupted* when SplatStation next starts, and a retry starts at training. Its `job.log` has a line
   every 15 s with the GPU's load, memory in use, temperature and power draw, so the log shows what the GPU was
@@ -415,6 +430,39 @@ taught SplatStation:
 format, works in SuperSplat, Postshot, Unity/Unreal plugins and the web viewers), `info.json` (photos, camera-solve
 quality, training stats, capture grade, measured quality) and `thumb.jpg`. Click **View** for the built-in viewer,
 or **Edit in SuperSplat** to crop and clean floaters.
+
+**The scan archive (`C:\splats`): every capture, kept to back up.** Every ZIP or video SplatStation receives,
+however it came (USB, drag and drop, Wi-Fi, the inbox, a club import), is also kept in `C:\splats\<Building>\`
+under its own name (`Unsorted` when it has no building), and SplatStation never deletes anything there: deleting a
+job from History, processing it again or freeing a club scan's cloud copy leaves it as it is. On the jobs' own
+drive it's a hard link to the job's file, so it takes no extra room while the job is there, and once the job is
+deleted it's what's left. On another drive it's a copy, checked byte for byte before it counts. A different
+capture with the same name goes in beside it, with `_2` on the end. Captures received before the archive existed
+go in when SplatStation starts (the 13 on this PC, about 2 GB, when it was added). The dashboard's *Scans kept* line
+gives the folder, how many captures it holds and their size; the Club page's *Free cloud copy* names the archive's
+copy as this PC's copy of the scan. Back the folder up and the photos are safe whatever happens to this PC or the
+club's cloud: copy it to Google Drive now and then, or have Google Drive for desktop keep it in step (in its
+preferences, add `C:\splats` as a folder from this computer, synced with Google Drive). A synced folder can follow
+deletions too, so remove nothing from `C:\splats` that isn't kept somewhere else. `archiveDir` in
+`station.config.json` moves it; a SplatStation started on another work folder (`--dir=`) keeps its own inside that
+folder (`station/lib/archive.mjs`).
+
+**Share a splat (a link anyone can open).** In the viewer, **⤴ Share** puts a finished splat on the club's GitHub
+Pages site: `https://regentscroll909.github.io/splatscout/view.html?s=<name>` opens it in any browser, phones
+included, and `splats.html` lists everything shared. Give it a title and, if you like, a credit, then **Publish**.
+SplatStation makes a lighter copy in `app/splats/<name>/` (the 1.3 million splats that count most, as a `.splat`
+file of about 42 MB at most; for a splat over half a million splats, a 400,000-splat copy that phones load first,
+about 13 MB; its thumbnail; `splat.json` with the title and start view), lists it in `app/splats/index.json`,
+commits just those files and pushes `main`; GitHub puts it live a minute or two later. **Update** replaces the copy
+under the same link (after a new crop, say); **Unpublish** takes it off the site. The panel says how much the site
+holds. GitHub's limits set the sizes: a file can't be over 100 MB (50 MB draws a warning) and a Pages site can be 1 GB,
+so SplatStation keeps the shared splats under 800 MB, about 15 big ones. Everything pushed stays in the repository's
+history even after it's unpublished (and the repository is public), so share the splats worth sharing, and check
+first that they show no people, screens or papers. It won't push anything but the splat: it refuses while `main`
+has other commits not on GitHub, or GitHub has commits this PC doesn't, or the folder isn't on `main`
+(`station/lib/publish.mjs`). Shared copies have no view-dependent colour (the `.splat` format keeps one colour per
+splat), so shiny surfaces look a little flatter than in SplatStation's viewer. The viewer page (`app/view.html`) uses
+the same renderer as SplatStation's, from jsDelivr; the app's offline cache leaves the splats out.
 
 **Measure quality (optional).** Everything else said about a splat's quality is a guess from its photos and its
 camera solve. For a real number, tick *Measure quality (hold back every 12th photo)* under Defaults, or *Measure
@@ -510,7 +558,7 @@ log says how much of each part was joined.
 ## 4. What was tested, and what still needs your Pixel
 
 Tested on this PC:
-- **Core checks**: `npm run check` (78 checks): sensor/screen orientation maths, projection, angular
+- **Core checks**: `npm run check` (81 checks): sensor/screen orientation maths, projection, angular
   velocity, sharpness and texture detection, image-motion tracking, coverage counting, free-space carving of
   depth noise, the flying-pixel depth filter, scan bounds, guide paths and pass completion, never sending you
   backwards, completing and skipping spots, re-alignment (any heading, rejecting look-alike rooms and plain
@@ -547,7 +595,10 @@ Tested on this PC:
   (training progress read from Brush's own lines, a job processed again showing and returning its own run and not
   the last run's snapshots, a silent run said and ended, COLMAP's matcher sent on after it stops by chance, the
   camera solve kept for the next run of the same capture and settings only, a job list that survives a stop
-  mid-write, and the PC held awake while there's work). The club checks run against an in-memory stand-in for Supabase
+  mid-write, and the PC held awake while there's work), an AR-pose solve whose laps came apart found from COLMAP's
+  own matches, sharing a splat (a lighter copy committed alone and pushed; refused when it would push other work or
+  GitHub has moved on), and the scan archive (every capture kept by building, as a hard link or a checked copy,
+  outliving its job, and named on the Club page as this PC's copy of the scan). The club checks run against an in-memory stand-in for Supabase
   (`tools/fake-supabase.mjs`; `tools/fake-supabase-server.mjs` serves it so the phone app and SplatStation can be
   tried together; `--demo` fills it with made-up members and scans to try the Campus and Club pages). The database rules themselves are tested on a real Postgres with `tools/sql-test.mjs`
   (needs `npm install --no-save @electric-sql/pglite`): who can add what, that points only come from
@@ -717,6 +768,7 @@ app/js/data/      IndexedDB storage, settings, ZIP export, campus (ASU buildings
                   campusmap (the published campus summary, kept offline; completion by campusmodel's rules)
 app/js/ui/        screens
 app/data/         asu-buildings.json (from OpenStreetMap: node tools/asu-buildings.mjs refreshes it)
+app/view.html     a shared splat (?s=<name>); app/splats.html lists them; app/splats/ holds them (SplatStation's Share)
 crowd/            supabase-setup.sql + supabase-beta.sql (the club database: tables, private buckets, rules, views),
                   supabase-campus.sql + supabase-campus-2.sql (the summary behind the phone's Campus map),
                   supabase-scans-only.sql (full scans only, points and missions from approved scans),
@@ -727,7 +779,8 @@ tools/            serve.mjs (dev server), check.mjs (self-checks), make-icons.mj
 station/          SplatStation: station.mjs (server, queue, inbox, merges), lib/ (zip, COLMAP, Brush, crop, walk maps, video, adb,
                   crowd + club + clubapi: the club, campus: the campus view's data, colmapmodel: COLMAP models read
                   as text or binary, placement: the building view's data and placements, awake: keeping the PC
-                  awake while there's work, files: the job list written so a stop can't spoil it),
+                  awake while there's work, files: the job list written so a stop can't spoil it, publish: sharing
+                  a splat on the GitHub Pages site, archive: every capture kept in C:\splats for good),
                   web/ (dashboard, viewer, walk.js: walk-mode collision shared with the self-checks, club, campus,
                   building: the building view, place.js: placing captures on a footprint (shared with the
                   self-checks), plan.js: floor plans of where photos were taken)

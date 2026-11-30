@@ -259,11 +259,11 @@ function freeCloud(x, title, cloud) {
       ? `Its entry in the club database (its row): @${x.handle} keeps the ${plural(x.points, 'point')} and still sees the scan in My scans as approved.`
       : `Its entry in the club database (its row): @${x.handle} still sees the scan in My scans as not approved${x.review_note ? ', with the reason' : ''}.`,
     x.splat ? `The splat built from it, on this PC${approved ? ' and on the campus map' : ''}.` : null,
-    x.zip ? `This PC’s copy of the scan: ${x.zip.name}, in ${x.zip.in === 'inbox' ? 'the inbox' : 'its job’s folder for as long as that job is in History'}.` : null,
+    x.zip ? `This PC’s copy of the scan: ${x.zip.name}, in ${x.zip.in === 'archive' ? `the scan archive (${x.zip.dir}), kept there for good: back that folder up and the photos are safe` : x.zip.in === 'inbox' ? 'the inbox' : 'its job’s folder for as long as that job is in History'}.` : null,
   ];
   const stops = [
     'Import again: the scan can’t be downloaded from the cloud any more.',
-    x.zip ? 'Processing it again needs this PC’s ZIP from then on: there is no other copy to fetch.' : 'Processing it again: there will be no copy of the scan left to process.',
+    x.zip ? `Processing it again needs this PC’s ZIP from then on${x.zip.in === 'archive' ? ' (the archive’s copy: drop it into the inbox)' : ''}: there is no other copy to fetch.` : 'Processing it again: there will be no copy of the scan left to process.',
   ];
   const lost = x.zip ? null
     : `This PC doesn’t have the scan’s ZIP (it was never imported here, or its job was deleted from History), so the photos are gone for good once the cloud copy is freed${x.splat ? '. The splat stays.' : ', and there is no splat of it on this PC.'}`;

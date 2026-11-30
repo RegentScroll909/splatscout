@@ -1,0 +1,129 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+  <meta name="theme-color" content="#111315">
+  <meta name="description" content="A 3D Gaussian splat of a space on the ASU campus, scanned with SplatScout.">
+  <title>Splat · SplatScout</title>
+  <link rel="icon" href="icons/icon.svg" type="image/svg+xml">
+  <link rel="preconnect" href="https://fonts.googleapis.com">
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+  <link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Space+Grotesk:wght@500;700&family=JetBrains+Mono:wght@400;500&display=swap">
+  <style>
+    /* One shared splat (published from SplatStation: station/lib/publish.mjs). Same look as the app: graphite, one
+       orange accent, square corners. */
+    :root { --bg: #111315; --surface: #17191c; --line: #2c3034; --text: #e9ecee; --muted: #949ca3; --accent: #ff6b2c; --accent-ink: #140700;
+      --mono: "JetBrains Mono", ui-monospace, Menlo, Consolas, monospace; --sans: "Space Grotesk", system-ui, sans-serif; color-scheme: dark; }
+    html, body { margin: 0; height: 100%; background: var(--bg); color: var(--text); font: 15px/1.4 var(--sans); overflow: hidden; }
+    #bar { position: fixed; top: 0; left: 0; right: 0; z-index: 10; display: flex; align-items: center; gap: 8px; flex-wrap: wrap;
+      padding: calc(8px + env(safe-area-inset-top, 0px)) 12px 8px; background: rgba(17, 19, 21, .82); border-bottom: 1px solid var(--line); backdrop-filter: blur(10px); }
+    #t { flex: 1; min-width: 0; }
+    #title { font-weight: 700; font-size: 17px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; display: block; }
+    #sub { font-family: var(--mono); font-size: 11px; color: var(--muted); letter-spacing: .04em; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; display: block; }
+    button, a.b { font: 500 13px var(--sans); color: var(--text); background: var(--surface); border: 1px solid var(--line); border-radius: 2px; padding: 7px 11px; cursor: pointer; text-decoration: none; white-space: nowrap; }
+    button:hover, a.b:hover { border-color: var(--muted); }
+    button.on { background: var(--accent); border-color: var(--accent); color: var(--accent-ink); font-weight: 700; }
+    #msg { position: fixed; inset: 0; display: grid; place-items: center; text-align: center; padding: 24px; color: var(--muted); font-family: var(--mono); font-size: 13px; pointer-events: none; }
+    #msg.err { color: #ffb4b4; pointer-events: auto; }
+    #help { position: fixed; left: 12px; bottom: calc(10px + env(safe-area-inset-bottom, 0px)); z-index: 10; font-family: var(--mono); font-size: 11px; color: var(--muted);
+      background: rgba(17, 19, 21, .82); border: 1px solid var(--line); padding: 6px 9px; }
+    #brand { position: fixed; right: 12px; bottom: calc(10px + env(safe-area-inset-bottom, 0px)); z-index: 10; font-family: var(--mono); font-size: 11px; color: var(--muted); text-decoration: none; }
+    #brand b { color: var(--accent); font-weight: 500; }
+    @media (max-width: 560px) { #help { display: none; } #t { flex-basis: 100%; } }
+  </style>
+  <script type="importmap">
+    {
+      "imports": {
+        "three": "https://cdn.jsdelivr.net/npm/three@0.169.0/build/three.module.js",
+        "@mkkellogg/gaussian-splats-3d": "https://cdn.jsdelivr.net/npm/@mkkellogg/gaussian-splats-3d@0.4.7/build/gaussian-splats-3d.module.js"
+      }
+    }
+  </script>
+</head>
+<body>
+  <header id="bar">
+    <div id="t"><span id="title">Loading…</span><span id="sub"></span></div>
+    <button id="home" title="Back to where the scan started" hidden>⌂ Start view</button>
+    <button id="detail" hidden></button>
+    <a class="b" href="splats.html" title="Every splat the club has shared">All splats</a>
+  </header>
+  <div id="msg">Loading the splat…</div>
+  <div id="help">Drag to look around · right-drag or two fingers to move · scroll or pinch to zoom</div>
+  <a id="brand" href="./" title="SplatScout: scan a space with your phone">Scanned with <b>SplatScout</b></a>
+  <script type="module">
+    import * as GaussianSplats3D from '@mkkellogg/gaussian-splats-3d';
+
+    const $ = (id) => document.getElementById(id);
+    const q = new URLSearchParams(location.search);
+    const name = q.get('s') || '';
+    const fail = (text) => {
+      $('msg').textContent = text;
+      $('msg').classList.add('err');
+      $('title').textContent = 'Splat not found';
+    };
+    const mb = (b) => `${(b / 1048576).toFixed(b < 10 * 1048576 ? 1 : 0)} MB`;
+
+    async function main() {
+      if (!/^[a-z0-9-]+$/.test(name)) return fail('This link doesn\'t name a splat. See all of them under "All splats".');
+      const base = `splats/${name}/`;
+      let meta;
+      try {
+        const r = await fetch(base + 'splat.json', { cache: 'no-cache' });
+        if (!r.ok) throw new Error(r.status);
+        meta = await r.json();
+      } catch {
+        return fail('This splat isn\'t on the site (any more). It may have been taken down, or the link is mistyped.');
+      }
+      document.title = `${meta.title} · SplatScout`;
+      $('title').textContent = meta.title;
+      const when = meta.captured ? new Date(meta.captured).toLocaleDateString(undefined, { year: 'numeric', month: 'short', day: 'numeric' }) : '';
+      $('sub').textContent = [meta.credit, when, `${(meta.splats || 0).toLocaleString()} splats`].filter(Boolean).join(' · ');
+
+      // Phones start with the lighter copy (it's about a third of the size and draws faster); the button swaps.
+      const light = meta.files && meta.files.light, full = meta.files.full;
+      const phone = matchMedia('(pointer: coarse)').matches && Math.min(screen.width, screen.height) < 900;
+      const useLight = !!light && (q.get('detail') === 'light' || (q.get('detail') !== 'full' && (phone || (navigator.deviceMemory && navigator.deviceMemory <= 4))));
+      const pick = useLight ? light : full;
+      if (light) {
+        $('detail').hidden = false;
+        $('detail').textContent = useLight ? `Full detail (${mb(full.bytes)})` : `Lighter (${mb(light.bytes)})`;
+        $('detail').title = useLight ? 'Load every splat that was shared (slower on phones)' : 'Load the lighter copy made for phones';
+        $('detail').onclick = () => {
+          q.set('detail', useLight ? 'full' : 'light');
+          location.search = q.toString();
+        };
+      }
+
+      const v = meta.view || { position: [0, 0, 3], lookAt: [0, 0, 0], up: [0, -1, 0] };
+      $('msg').textContent = `Loading ${mb(pick.bytes)}…`;
+      const viewer = new GaussianSplats3D.Viewer({
+        cameraUp: v.up || [0, -1, 0],
+        initialCameraPosition: v.position,
+        initialCameraLookAt: v.lookAt,
+        sharedMemoryForWorkers: false, // GitHub Pages can't send the headers that would allow shared memory
+        antialiased: true,
+        useBuiltInControls: true,
+      });
+      try {
+        // Downloaded whole, then shown (with the renderer's own progress bar): streaming it in as it arrives needs
+        // the server to say the file's length up front, which not every server does.
+        await viewer.addSplatScene(base + pick.file, { format: GaussianSplats3D.SceneFormat.Splat, splatAlphaRemovalThreshold: 5, showLoadingUI: true, progressiveLoad: false });
+      } catch (e) {
+        return fail('The splat couldn\'t be loaded: ' + (e && e.message ? e.message : e));
+      }
+      viewer.start();
+      $('msg').textContent = '';
+      $('home').hidden = false;
+      $('home').onclick = () => {
+        viewer.camera.position.fromArray(v.position);
+        if (viewer.controls) {
+          viewer.controls.target.fromArray(v.lookAt);
+          viewer.controls.update();
+        } else viewer.camera.lookAt(...v.lookAt);
+      };
+    }
+    main().catch((e) => fail('Something went wrong: ' + (e && e.message ? e.message : e)));
+  </script>
+</body>
+</html>

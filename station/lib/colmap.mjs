@@ -297,6 +297,80 @@ export function strayedFromAR(images, frames, { far = 1, few = 50 } = {}) {
   return out;
 }
 
+/**
+ * Whether a model agrees with the matches it was made from, for photos taken far apart in the capture: of the
+ * verified feature matches between two photos that are both in the model, the share that ended up as one and the
+ * same 3-D point. Photos taken together (`near`) for comparison. A solve from AR poses can come apart lap by lap:
+ * tracking drifts by a few centimetres and a degree or two between laps, triangulation then can't join a lap's
+ * view of a wall to another's, so each lap makes its own copy of the room, and the model looks fine (every point
+ * sits on its own lap's photos to half a pixel) while the splat trained on it ghosts and smears. In a real scan
+ * ("Tezt7", 409 photos in four laps) 1.4% of the far pairs' matches were shared (55% near); solved from the
+ * photos instead, 95%.
+ * @param {string} dbFile the COLMAP database the model was made from
+ * @param {string} modelDir a binary model (images.bin); a text one gives null
+ * @param {{far?: number, near?: number, minInliers?: number}} [o] photos at least `far` apart in capture order (by
+ *   name) count as far, `near` or fewer as near; pairs with fewer verified matches than `minInliers` don't count
+ * @returns {Promise<{far: number, near: number, farPairs: number, nearPairs: number}|null>}
+ */
+export async function matchAgreement(dbFile, modelDir, { far = 60, near = 8, minInliers = 80 } = {}) {
+  const bin = join(modelDir, 'images.bin');
+  if (!existsSync(bin) || !existsSync(dbFile)) return null;
+  // Each photo in the model: which 3-D point each of its features became (-1: none).
+  const b = readFileSync(bin), imgs = new Map();
+  let o = 8;
+  for (let i = 0, n = Number(b.readBigUInt64LE(0)); i < n && o < b.length; i++) {
+    const id = b.readUInt32LE(o);
+    o += 4 + 56 + 4; // id, quaternion and translation, camera id
+    o = b.indexOf(0, o) + 1; // name
+    const np = Number(b.readBigUInt64LE(o));
+    o += 8;
+    const p3d = new Int32Array(np);
+    for (let k = 0; k < np; k++, o += 24) {
+      const lo = b.readUInt32LE(o + 16), hi = b.readUInt32LE(o + 20);
+      p3d[k] = lo === 0xffffffff && hi === 0xffffffff ? -1 : lo;
+    }
+    imgs.set(id, p3d);
+  }
+  const { DatabaseSync } = await import('node:sqlite');
+  const d = new DatabaseSync(dbFile, { readOnly: true });
+  const acc = { far: [0, 0, 0], near: [0, 0, 0] }; // shared matches, matches, pairs
+  try {
+    const order = new Map(d.prepare('select image_id, name from images').all().sort((x, y) => (x.name < y.name ? -1 : x.name > y.name ? 1 : 0)).map((r, i) => [r.image_id, i]));
+    const MAX = 2147483647n; // COLMAP's pair id: image_id1 * 2147483647 + image_id2
+    for (const r of d.prepare('select pair_id, rows, data from two_view_geometries where rows >= ?').iterate(minInliers)) {
+      const pid = BigInt(r.pair_id), a = Number(pid / MAX), c = Number(pid % MAX);
+      const A = imgs.get(a), C = imgs.get(c);
+      if (!A || !C || !r.data) continue;
+      const gap = Math.abs(order.get(a) - order.get(c));
+      const bucket = gap >= far ? acc.far : gap <= near ? acc.near : null;
+      if (!bucket) continue;
+      const buf = Buffer.from(r.data.buffer, r.data.byteOffset, r.data.byteLength);
+      let shared = 0;
+      for (let k = 0; k < r.rows; k++) {
+        const p = A[buf.readUInt32LE(k * 8)];
+        if (p >= 0 && p === C[buf.readUInt32LE(k * 8 + 4)]) shared++;
+      }
+      bucket[0] += shared;
+      bucket[1] += r.rows;
+      bucket[2]++;
+    }
+  } finally {
+    d.close();
+  }
+  const f = (x) => (x[1] ? x[0] / x[1] : null);
+  return { far: f(acc.far), near: f(acc.near), farPairs: acc.far[2], nearPairs: acc.near[2] };
+}
+
+/**
+ * A model whose photos taken far apart don't agree (see matchAgreement): enough such pairs, and their matches
+ * shared at under 0.3 times the rate of photos taken together. The club's AR-pose solves (Nov 2026): Tezt7 0.02
+ * (its splat ghosted even seen from where its own photos were taken), Left wing low 0.14, Next to stair exit 0.37,
+ * C42 0.70; Tezt7 solved from its photos instead: 1.03.
+ */
+export function lapsApart(a, { minPairs = 30, ratio = 0.3 } = {}) {
+  return !!(a && a.far != null && a.near && a.farPairs >= minPairs && a.near >= 0.1 && a.far / a.near < ratio);
+}
+
 /** The database's images with their camera, frame and rig ids (Node's built-in SQLite reads it). */
 async function databaseImages(db) {
   const { DatabaseSync } = await import('node:sqlite');
@@ -601,6 +675,7 @@ export async function reconstruct(p) {
   if (posed) {
     result = await posedReconstruction(p, db, nImages);
     if (!result) say('AR-pose reconstruction was weak; falling back to full structure-from-motion.');
+    else if (result.apart) result = await solveFromPhotos(p, db, nImages, result);
   }
   if (!result) result = await unposedReconstruction(p, db, nImages);
 
@@ -750,9 +825,15 @@ async function posedReconstruction(p, db, nImages) {
     say(`AR-pose model: ${stats.images}/${nImages} photos, ${stats.points} points, ${stats.reprojError.toFixed(2)} px error.`);
     progress('mapping', 1);
     if (stats.images < nImages * 0.6 || stats.points < 2000 || stats.reprojError > 2.5) return null;
+    // Do photos taken far apart (another lap) agree with each other? A solve can look fine on its numbers and
+    // still have come apart lap by lap (see matchAgreement); reconstruct() then solves it from the photos.
+    let agree = null;
+    try {
+      agree = await matchAgreement(db, out);
+    } catch {}
     // Any lens with distortion (photos without an exact lens, each refined) means undistorting the photos for
     // training. A scan's single PINHOLE camera, or club photos that are all AR photos, need nothing.
-    return { modelDir: out, stats, mode: 'ar-poses', needsUndistort: lensesOf(p).some((c) => !/PINHOLE/.test(c ? c.model : 'SIMPLE_RADIAL')) };
+    return { modelDir: out, stats, mode: 'ar-poses', agree, apart: lapsApart(agree), needsUndistort: lensesOf(p).some((c) => !/PINHOLE/.test(c ? c.model : 'SIMPLE_RADIAL')) };
   } catch (e) {
     if (e.cancelled) throw e;
     say('AR-pose reconstruction failed: ' + e.message.split('\n')[0]);
@@ -813,6 +894,37 @@ async function placeParts(p, db, model, parts, k, moved) {
   await run(colmap, ['point_triangulator', '--database_path', db, '--image_path', imagesDir, '--input_path', txt,
     '--output_path', tri, '--clear_points', '0', '--refine_intrinsics', '0'], { log, token });
   return { dir: tri, images: (await modelStats(colmap, tri)).images };
+}
+
+const pct = (x) => `${(100 * x).toFixed(x < 0.1 ? 1 : 0)}%`;
+
+/**
+ * The AR-pose solve came apart between laps (lapsApart): solve the cameras from the photos alone, and line that
+ * up with the AR positions (metres, level floor, the scan outline where it was marked). It's used when it places
+ * about as many photos and its far-apart photos agree; otherwise the AR-pose solve stays, said so.
+ */
+async function solveFromPhotos(p, db, nImages, posed) {
+  const { say } = p, a = posed.agree;
+  say(`The AR-pose solve came apart between laps: of the matches between photos taken minutes apart that show the same things, only ${pct(a.far)} became the same 3-D points (${pct(a.near)} for photos taken together). Tracking drifted between laps, so each lap would leave its own copy of the room in the splat (doubled, smeared surfaces). Solving the cameras from the photos instead; this takes about as long again.`);
+  let sfm = null;
+  try {
+    sfm = await unposedReconstruction(p, db, nImages);
+  } catch (e) {
+    if (e.cancelled) throw e;
+    say(`Solving from the photos didn't work (${e.message.split('\n')[0]}): keeping the AR-pose solve.`);
+    return posed;
+  }
+  let again = null;
+  try {
+    again = await matchAgreement(db, sfm.modelDir);
+  } catch {}
+  const enough = sfm.stats.images >= posed.stats.images * 0.9;
+  if (sfm.mode === 'sfm-ar' && enough && again && !lapsApart(again)) {
+    say(`Using the solve from the photos: ${sfm.stats.images} of ${nImages} photos placed, ${pct(again.far)} of the far-apart matches now shared, lined up with the AR positions.`);
+    return { ...sfm, agree: again, replaced: { mode: posed.mode, agree: a } };
+  }
+  say(`Keeping the AR-pose solve: the one from the photos ${sfm.mode !== 'sfm-ar' ? "couldn't be lined up with the AR positions" : !enough ? `placed only ${sfm.stats.images} of ${nImages} photos` : 'came apart too'}. Expect some doubled surfaces in this splat; a capture with more overlap between laps (each starting where the last one did) solves better.`);
+  return posed;
 }
 
 async function unposedReconstruction(p, db, nImages) {

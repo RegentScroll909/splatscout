@@ -1,0 +1,70 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+  <meta name="theme-color" content="#111315">
+  <meta name="description" content="3D Gaussian splats of spaces on the ASU campus, scanned with SplatScout.">
+  <title>Shared splats · SplatScout</title>
+  <link rel="icon" href="icons/icon.svg" type="image/svg+xml">
+  <link rel="preconnect" href="https://fonts.googleapis.com">
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+  <link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Space+Grotesk:wght@500;700&family=JetBrains+Mono:wght@400;500&display=swap">
+  <style>
+    :root { --bg: #111315; --surface: #17191c; --line: #2c3034; --text: #e9ecee; --muted: #949ca3; --accent: #ff6b2c;
+      --mono: "JetBrains Mono", ui-monospace, Menlo, Consolas, monospace; --sans: "Space Grotesk", system-ui, sans-serif; color-scheme: dark; }
+    html, body { margin: 0; background: var(--bg); color: var(--text); font: 15px/1.45 var(--sans); }
+    body::before { content: ''; position: fixed; inset: 0; z-index: -1; pointer-events: none;
+      background-image: linear-gradient(rgba(255,255,255,.035) 1px, transparent 1px), linear-gradient(90deg, rgba(255,255,255,.035) 1px, transparent 1px); background-size: 24px 24px; }
+    main { max-width: 980px; margin: 0 auto; padding: calc(22px + env(safe-area-inset-top, 0px)) 16px 40px; }
+    .kicker { font-family: var(--mono); font-size: 11px; letter-spacing: .14em; text-transform: uppercase; color: var(--muted); }
+    h1 { font-size: 30px; margin: 4px 0 6px; letter-spacing: -.01em; }
+    p.lede { color: var(--muted); margin: 0 0 18px; max-width: 640px; }
+    .grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(230px, 1fr)); gap: 10px; }
+    a.card { display: block; background: var(--surface); border: 1px solid var(--line); color: var(--text); text-decoration: none; }
+    a.card:hover { border-color: var(--accent); }
+    .thumb { aspect-ratio: 16 / 9; background: #0b0d0f center / cover no-repeat; border-bottom: 1px solid var(--line); }
+    .body { padding: 10px 12px 12px; }
+    .name { font-weight: 700; }
+    .meta { font-family: var(--mono); font-size: 11px; color: var(--muted); margin-top: 3px; }
+    .empty { border: 1px dashed var(--line); padding: 30px 16px; text-align: center; color: var(--muted); }
+    footer { margin-top: 26px; font-family: var(--mono); font-size: 11px; color: var(--muted); }
+    footer a { color: var(--accent); }
+  </style>
+</head>
+<body>
+  <main>
+    <div class="kicker">ASU 3D Campus Club</div>
+    <h1>Shared splats</h1>
+    <p class="lede">Spaces on campus scanned with a phone and turned into 3D Gaussian splats. Open one to look around it in your browser.</p>
+    <div id="list" class="grid"></div>
+    <footer>Scanned with <a href="./">SplatScout</a>.</footer>
+  </main>
+  <script type="module">
+    const list = document.getElementById('list');
+    const el = (tag, cls, text) => {
+      const e = document.createElement(tag);
+      if (cls) e.className = cls;
+      if (text != null) e.textContent = text;
+      return e;
+    };
+    try {
+      const r = await fetch('splats/index.json', { cache: 'no-cache' });
+      const { splats = [] } = r.ok ? await r.json() : {};
+      if (!splats.length) list.replaceWith(el('p', 'empty', 'Nothing shared yet.'));
+      for (const s of splats) {
+        const a = el('a', 'card');
+        a.href = `view.html?s=${encodeURIComponent(s.name)}`;
+        const t = el('div', 'thumb');
+        if (s.thumb) t.style.backgroundImage = `url("splats/${encodeURIComponent(s.name)}/${encodeURIComponent(s.thumb)}")`;
+        const body = el('div', 'body');
+        body.append(el('div', 'name', s.title), el('div', 'meta', [s.credit, s.published && new Date(s.published).toLocaleDateString(undefined, { year: 'numeric', month: 'short', day: 'numeric' }), s.bytes && `${Math.round(s.bytes / 1048576)} MB`].filter(Boolean).join(' · ')));
+        a.append(t, body);
+        list.append(a);
+      }
+    } catch {
+      list.replaceWith(el('p', 'empty', 'The list of splats couldn\'t be loaded. Try again in a moment.'));
+    }
+  </script>
+</body>
+</html>

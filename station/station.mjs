@@ -24,8 +24,12 @@ import { campusData, saveFloors, saveSize, setSince, publishSummary, savePublish
 import { buildingView, savePlacement, viewPoints, libraryFolderOf, keepCameras, splatPreview } from './lib/placement.mjs';
 import { keepAwake, heldAwake } from './lib/awake.mjs';
 import { writeFileAtomic, readList } from './lib/files.mjs';
+import { writeShare, removeShare, commitAndPush, restorePaths, repoState, siteUsage, estimate, readIndex, SITE_BUDGET } from './lib/publish.mjs';
+import { archiveFile, archiveJobs, archiveStats } from './lib/archive.mjs';
 
 const HERE = dirname(fileURLToPath(import.meta.url));
+// SplatStation runs from the SplatScout repository, whose app/ folder is the GitHub Pages site splats are shared on.
+const REPO = process.env.SPLATSTATION_REPO || join(HERE, '..');
 let PKG_VERSION = '0';
 try {
   PKG_VERSION = JSON.parse(readFileSync(join(HERE, '..', 'package.json'), 'utf8')).version;
@@ -109,9 +113,23 @@ function newJob(file, opts = {}) {
   jobs.unshift(job);
   changed(job);
   say(start ? `Queued ${basename(file)} (${PRESETS[job.preset].label}).` : `Received ${basename(file)}. It waits until you press Process.`, job);
-  inspectSource(job);
+  // Into the scan archive once its building is known (from its manifest): kept there whatever happens to the job.
+  inspectSource(job).finally(() => keepInArchive(job));
   pump();
   return job;
+}
+
+/** Keep a job's capture in the scan archive (archive.mjs), saying where; a failure is said too, and nothing stops. */
+function keepInArchive(job) {
+  if (!job.source || job.source.kind === 'merge' || !existsSync(job.source.file)) return;
+  try {
+    const r = archiveFile(cfg.dirs.archive, job.source.file, job.building);
+    job.archived = r.path;
+    changed(job);
+    if (r.how !== 'there') say(`Kept in the scan archive: ${r.path}`, job);
+  } catch (e) {
+    say(`Couldn't keep ${job.source.name} in the scan archive (${cfg.dirs.archive}): ${e.message}`, job);
+  }
 }
 
 /** What's in a SplatScout ZIP (photos, grade, scan area), shown before processing. */
@@ -406,6 +424,7 @@ setInterval(watchUploads, 60e3).unref();
 
 // ------------------------------------------------------------------------------------ crops
 let cropBusy = false;
+let publishBusy = false; // a splat being published to the club site (one at a time: it commits and pushes)
 const cropMaps = new Map(); // folder -> {key, map}
 
 /** Where a library splat's crop stands: what to crop from, the outline in use and the capture's own. */
@@ -492,7 +511,7 @@ const server = createServer(async (req, res) => {
     if (path === '/api/status') {
       return sendJson(res, {
         tools: Object.fromEntries(Object.entries(cfg.tools).map(([k, v]) => [k, v ? basename(v) : null])),
-        workDir: cfg.workDir, inbox: cfg.dirs.inbox, library: cfg.dirs.library,
+        workDir: cfg.workDir, inbox: cfg.dirs.inbox, library: cfg.dirs.library, archive: archiveStats(cfg.dirs.archive),
         preset: cfg.preset, presets: PRESETS, usePoses: cfg.usePoses, cropToBounds: cfg.cropToBounds !== false, adbAutoImport: cfg.adbAutoImport,
         phoneAutoImport: !!cfg.phoneAutoImport, autoProcess: !!cfg.autoProcess, measureQuality: !!cfg.measureQuality, queuePaused,
         lan: lanUrls(), gpu, phone: phone.status, running: current ? current.job.id : null,
@@ -642,6 +661,85 @@ const server = createServer(async (req, res) => {
         return sendJson(res, { error: e.message }, e.code === 'no-cloud-copy' ? 410 : 500);
       } finally {
         crowdBusy.delete(id);
+      }
+    }
+    if (path.startsWith('/api/publish')) {
+      // Sharing a library splat on the GitHub Pages site (publish.mjs). It commits and pushes from this PC's copy of
+      // the repository, so like the club tools it only answers this PC.
+      if (!isLocal(req)) return sendJson(res, { error: 'Splats can only be published from the PC running SplatStation.' }, 403);
+      const b = req.method === 'POST' ? await readBody(req) : null;
+      const ply = (b ? b.ply : url.searchParams.get('ply')) || '';
+      const file = ply.startsWith('/files/library/') && under(cfg.dirs.library, ply.slice('/files/library/'.length));
+      if (!file || basename(file) !== 'scene.ply' || !existsSync(file)) return sendJson(res, { error: 'Only splats in the library can be published.' }, 404);
+      const folder = dirname(file);
+      let info = {};
+      try {
+        info = JSON.parse(readFileSync(join(folder, 'info.json'), 'utf8'));
+      } catch {}
+      const linkOf = (repo, name) => (repo.url ? `${repo.url}view.html?s=${encodeURIComponent(name)}` : null);
+      // Still listed on the site? (It may have been taken off by hand, or from another PC.)
+      const listed = (name) => readIndex(REPO).splats.some((s) => s.name === name);
+      if (!b) {
+        const repo = await repoState(REPO);
+        const pub = info.published && listed(info.published.name) ? { ...info.published, url: linkOf(repo, info.published.name) } : null;
+        return sendJson(res, { published: pub, estimate: estimate(file), repo, usage: siteUsage(REPO), busy: publishBusy });
+      }
+      if (publishBusy) return sendJson(res, { error: 'Another splat is being published. Try again in a minute.' }, 409);
+      publishBusy = true;
+      try {
+        const repo = await repoState(REPO);
+        if (!repo.ok) return sendJson(res, { error: repo.problem }, 409);
+        const saveInfo = (patch) => {
+          const fresh = JSON.parse(readFileSync(join(folder, 'info.json'), 'utf8'));
+          Object.assign(fresh, patch);
+          for (const k of Object.keys(patch)) if (patch[k] === undefined) delete fresh[k];
+          writeFileSync(join(folder, 'info.json'), JSON.stringify(fresh, null, 2));
+        };
+        if (path === '/api/publish/remove') {
+          const name = info.published && info.published.name;
+          if (!name || !listed(name)) {
+            saveInfo({ published: undefined });
+            return sendJson(res, { ok: true, removed: false });
+          }
+          const paths = removeShare(REPO, name);
+          let r;
+          try {
+            r = await commitAndPush(REPO, paths, `Unpublish splat: ${info.building || ''} · ${info.room || ''}`.trim());
+          } catch (e) {
+            await restorePaths(REPO, paths);
+            return sendJson(res, { error: e.message }, 409);
+          }
+          saveInfo({ published: undefined });
+          say(r.pushed ? `Took ${info.building} / ${info.room} off the club site (${name}); GitHub updates the site in a minute or two.` : `Took ${name} off the site in a commit (${r.commit}) that couldn't be pushed: ${r.error}`);
+          return sendJson(res, { ok: true, removed: true, ...r });
+        }
+        // Publish (again): the copies, then exactly those files committed and pushed.
+        const est = estimate(file), usage = siteUsage(REPO);
+        const old = info.published && listed(info.published.name) ? (readIndex(REPO).splats.find((s) => s.name === info.published.name) || {}).bytes || 0 : 0;
+        if (usage.bytes - old + est.bytes > SITE_BUDGET) {
+          return sendJson(res, { error: `The club site has ${(usage.bytes / 1048576).toFixed(0)} MB of splats; this one (about ${(est.bytes / 1048576).toFixed(0)} MB) would take it past ${(SITE_BUDGET / 1048576).toFixed(0)} MB (GitHub Pages sites can be 1 GB). Unpublish one first.` }, 409);
+        }
+        say(`Publishing ${info.building} / ${info.room}: making a shareable copy (${est.full.toLocaleString()} of its ${est.splats.toLocaleString()} splats)…`);
+        let share;
+        try {
+          share = await writeShare({ root: REPO, folder, title: b.title, credit: b.credit });
+        } catch (e) {
+          return sendJson(res, { error: 'Could not make the shareable copy: ' + e.message }, 500);
+        }
+        let r;
+        try {
+          r = await commitAndPush(REPO, share.files, `Publish splat: ${share.entry.title}`);
+        } catch (e) {
+          await restorePaths(REPO, share.files);
+          return sendJson(res, { error: e.message }, 409);
+        }
+        const url = linkOf(repo, share.name);
+        saveInfo({ published: { name: share.name, at: share.entry.published, commit: r.commit, pushed: r.pushed, bytes: share.bytes } });
+        say(r.pushed ? `Published ${share.entry.title} (${(share.bytes / 1048576).toFixed(0)} MB): ${url} (GitHub puts it live in a minute or two).`
+          : `Committed ${share.entry.title} (${r.commit}) but couldn't push it: ${r.error}`);
+        return sendJson(res, { ok: true, url, name: share.name, bytes: share.bytes, ...r });
+      } finally {
+        publishBusy = false;
       }
     }
     if (path === '/api/crop') {
@@ -913,7 +1011,12 @@ server.listen(cfg.port, () => {
   console.log(`  COLMAP:     ${cfg.tools.colmap || 'NOT FOUND'}`);
   console.log(`  Brush:      ${cfg.tools.brush || 'NOT FOUND'}`);
   console.log(`  adb:        ${cfg.tools.adb || 'not found (USB auto-import off)'}\n`);
+  console.log(`  Scans kept:  ${cfg.dirs.archive}\n`);
   for (const note of startNotes) say(note);
+  // Captures received before the scan archive existed (or while it couldn't be written to) go in now.
+  const kept = archiveJobs(cfg.dirs.archive, jobs);
+  if (kept.linked || kept.copied) say(`Scan archive: kept ${kept.linked + kept.copied} earlier capture${kept.linked + kept.copied === 1 ? '' : 's'} in ${cfg.dirs.archive}.`);
+  if (kept.failed.length) say(`Scan archive: ${kept.failed.length} capture${kept.failed.length === 1 ? '' : 's'} couldn't be kept in ${cfg.dirs.archive} (${kept.failed[0].error}).`);
   scanInbox();
   pump();
 });

@@ -78,6 +78,8 @@ async function loadStatus() {
   $('#paths').replaceChildren(...[
     pathRow('Inbox', status.inbox),
     pathRow('Library', status.library),
+    // Every capture is kept here for good, to back up (station/lib/archive.mjs).
+    status.archive ? pathRow('Scans kept', `${status.archive.dir}  ·  ${status.archive.count} capture${status.archive.count === 1 ? '' : 's'}, ${status.archive.bytes >= 1073741824 ? `${(status.archive.bytes / 1073741824).toFixed(1)} GB` : fmtMB(status.archive.bytes)}`) : null,
     status.lan.length ? pathRow('Phone on Wi-Fi', status.lan.join('  ')) : null,
     !t.colmap || !t.brush ? h('div', { class: 'err' }, `Missing tools: ${[!t.colmap && 'COLMAP', !t.brush && 'Brush'].filter(Boolean).join(', ')}. Edit station.config.json.`) : null,
   ].filter(Boolean));

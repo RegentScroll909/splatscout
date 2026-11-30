@@ -10,6 +10,7 @@ import { networkInterfaces } from 'node:os';
 import * as crowd from './crowd.mjs';
 import * as club from './club.mjs';
 import { readZipText } from './zipread.mjs';
+import { archiveList } from './archive.mjs';
 import { approvalFacts, normRoom } from './campus.mjs';
 import { scoreScan } from '../../app/js/core/clubrules.js';
 
@@ -68,8 +69,14 @@ async function scanIn(file) {
  * The page says which before it frees a cloud copy, so a ZIP only counts when its manifest names this scan
  * (the eight characters of the id in its file name could be another scan's).
  */
-async function zipOf(row, jobs, inbox) {
+async function zipOf(row, jobs, inbox, archive = null) {
   const tag = `club-${row.id.slice(0, 8)}`;
+  // The scan archive first (archive.mjs): a copy there stays when its job is deleted, so that's the one to name.
+  if (archive) {
+    for (const f of archiveList(archive)) {
+      if (f.name.includes(tag) && /\.zip$/i.test(f.name) && (await scanIn(f.path)) === row.id) return { name: f.name, in: 'archive', dir: archive };
+    }
+  }
   for (const j of jobs) {
     const mine = !!j.source && !j.source.parts && !!j.club && j.club.id === row.id; // processed here as this scan (a ZIP that was renamed)
     for (const s of j.source ? j.source.parts || [j.source] : []) {
@@ -137,7 +144,7 @@ export async function handleClub(ctx) {
             job: job ? { id: job.id, status: job.status, stage: job.stage || null, error: job.error || null } : null,
             splat: item ? { path: item.path, title: `${item.info.building || item.building} · ${item.info.room || item.room}`, created: item.info.created || null, view: item.info.view || null, review: item.info.review || null } : null,
             award: item && row.status !== 'approved' && row.status !== 'rejected' ? pointsFor(row, item, data, missions) : null,
-            zip: await zipOf(row, jobs, cfg.dirs.inbox), // this PC's own copy of the scan, if it still has one
+            zip: await zipOf(row, jobs, cfg.dirs.inbox, cfg.dirs.archive), // this PC's own copy of the scan, if it still has one
           });
         }
         return sendJson(res, { scans });

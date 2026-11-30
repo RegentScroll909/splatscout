@@ -45,6 +45,19 @@
     #crop .seg button.sel { background: #0e5f69; color: #fff; }
     #crop .dim { opacity: .45; }
     #cropApply.done { background: transparent; border-color: #3a3040; color: #9aa; }
+    /* Sharing on the club site (GitHub Pages) */
+    #share { position: fixed; top: 56px; right: 12px; width: min(360px, calc(100vw - 24px)); max-height: calc(100vh - 70px); overflow: auto; background: #0b0d10ee; border: 1px solid #3a3040; border-radius: 10px; padding: 12px; z-index: 12; display: none; box-sizing: border-box; }
+    #share.shown { display: block; }
+    #share .head { display: flex; align-items: center; gap: 8px; margin-bottom: 8px; }
+    #share .head b { margin-right: auto; }
+    #share label { display: block; font-size: 12px; color: #9aa; margin-top: 8px; }
+    #share input[type=text] { width: 100%; box-sizing: border-box; font: inherit; color: #eee; background: #16191d; border: 1px solid #3a3040; border-radius: 6px; padding: 6px 8px; margin-top: 3px; }
+    #share .hint { font-size: 12px; color: #9aa; margin: 8px 0 0; line-height: 1.4; }
+    #share .row { display: flex; align-items: center; gap: 8px; margin-top: 10px; flex-wrap: wrap; }
+    #share .grow { flex: 1; }
+    #shareNow { margin: 0; padding: 8px 10px; border-radius: 6px; font-size: 13px; line-height: 1.4; background: #16191d; border: 1px solid #2c3034; word-break: break-all; }
+    #shareNow a { color: #ff8a57; }
+    #shareErr { color: #ffb4b4; }
   </style>
   <script type="importmap">
     {
@@ -63,6 +76,7 @@
     <button id="flip" title="Turn the scene upside down if it loads inverted">⇅ Flip up</button>
     <button id="home" title="Back to the first photo's viewpoint">⌂ Start view</button>
     <button id="cropBtn" title="See or change how the splat is cropped to the scan area" hidden>⬚ Crop</button>
+    <button id="shareBtn" title="Put this splat on the club's GitHub Pages site and get a link anyone can open" hidden>⤴ Share</button>
     <a class="b" id="dl" download>⬇ .ply</a>
     <a class="b" href="https://superspl.at/editor" target="_blank" rel="noopener" title="Open SuperSplat, then drag the .ply onto it to clean up floaters">✂ Edit in SuperSplat</a>
   </div>
@@ -86,6 +100,21 @@
     <div class="row"><button id="cropReset" title="Back to the outline marked on the phone">Reset outline</button><span class="grow"></span><button id="cropApply" class="on">Apply</button></div>
     <p class="hint" id="cropMsg"></p>
     <div class="row"><button id="cropPeek" class="grow" title="See exactly what the crop took out (it comes back when the crop is turned off)" hidden>Show only what’s removed</button></div>
+  </div>
+  <div id="share">
+    <div class="head"><b>Share on the club site</b><button id="shareClose" title="Close">✕</button></div>
+    <p id="shareNow">Loading…</p>
+    <label>Title <input type="text" id="shareTitle" maxlength="120"></label>
+    <label>Credit (optional) <input type="text" id="shareCredit" maxlength="120" placeholder="e.g. Scanned by the ASU 3D Campus Club"></label>
+    <p class="hint" id="shareWhat"></p>
+    <p class="hint" id="shareUsage"></p>
+    <div class="row">
+      <button id="shareCopy" hidden>Copy link</button>
+      <button id="shareRemove" hidden title="Take it off the site (it stays in the repository's history)">Unpublish</button>
+      <span class="grow"></span>
+      <button id="sharePublish" class="on">Publish</button>
+    </div>
+    <p class="hint" id="shareMsg"></p>
   </div>
   <script type="module">
     import * as THREE from 'three';
@@ -551,6 +580,7 @@
     };
 
     async function openCrop() {
+      $('share').classList.remove('shown');
       $('crop').classList.add('shown');
       $('cropMsg').textContent = 'Loading…';
       let j;
@@ -739,6 +769,93 @@
     };
     // Only splats in the library can be re-cropped (job previews are still training).
     $('cropBtn').hidden = !(ply && ply.startsWith('/files/library/'));
+
+    // ------------------------------------------------------------------ share on the club site
+    // A lighter copy of the splat goes on the club's GitHub Pages site (SplatStation commits and pushes it), with a
+    // link anyone can open. See station/lib/publish.mjs.
+    const share = { st: null, busy: false };
+    const mb = (b) => `${(b / 1048576).toFixed(b < 10 * 1048576 ? 1 : 0)} MB`;
+    function showShare() {
+      const st = share.st;
+      if (!st) return;
+      const pub = st.published, now = $('shareNow');
+      if (pub) {
+        const a = document.createElement('a');
+        a.href = pub.url;
+        a.target = '_blank';
+        a.rel = 'noopener';
+        a.textContent = pub.url;
+        now.replaceChildren(pub.pushed === false ? 'Committed but not on GitHub yet: ' : 'Shared: ', a);
+      } else now.textContent = 'Not shared yet.';
+      const e = st.estimate;
+      $('shareWhat').textContent = `${pub ? 'Updating it replaces' : 'Publishing makes'} a copy with ${e.full.toLocaleString()} of its ${e.splats.toLocaleString()} splats${e.light ? ` (and ${e.light.toLocaleString()} for phones)` : ''}, about ${mb(e.bytes)}, commits just that and pushes it to GitHub. Anyone with the link can see it, and it stays in the repository's history even if you unpublish it, so check it shows no people, screens or papers first.`;
+      $('shareUsage').textContent = `The club site holds ${mb(st.usage.bytes)} of splats (${st.usage.count} shared); the limit here is ${mb(st.usage.budget)} (GitHub Pages: 1 GB a site).`;
+      $('shareCopy').hidden = !pub;
+      $('shareRemove').hidden = !pub;
+      const blocked = !st.repo.ok;
+      $('sharePublish').textContent = pub ? 'Update' : 'Publish';
+      $('sharePublish').disabled = blocked || share.busy;
+      $('shareRemove').disabled = blocked || share.busy;
+      if (blocked) $('shareMsg').textContent = st.repo.problem;
+    }
+    async function openShare() {
+      $('crop').classList.remove('shown');
+      $('share').classList.add('shown');
+      $('shareMsg').textContent = '';
+      $('shareNow').textContent = 'Loading…';
+      try {
+        const r = await fetch(`/api/publish?ply=${encodeURIComponent(ply)}`);
+        if (!(r.headers.get('content-type') || '').includes('json')) throw new Error('Restart SplatStation to share splats (it was started before this existed).');
+        const j = await r.json();
+        if (j.error) throw new Error(j.error);
+        share.st = j;
+        if (!$('shareTitle').value) $('shareTitle').value = q.get('title') || '';
+        showShare();
+      } catch (e) {
+        $('shareNow').textContent = e.message;
+        $('sharePublish').disabled = true;
+      }
+    }
+    async function sharePost(path, body, doing) {
+      if (share.busy) return;
+      share.busy = true;
+      showShare();
+      $('shareMsg').textContent = doing;
+      try {
+        const r = await fetch(path, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) }).then((x) => x.json());
+        if (r.error) throw new Error(r.error);
+        $('shareMsg').textContent = r.removed === false ? 'It wasn\'t on the site any more.'
+          : r.removed ? (r.pushed ? 'Taken off the site. GitHub updates it in a minute or two.' : `Taken off in a commit that couldn't be pushed: ${r.error}`)
+            : r.pushed ? 'Done. GitHub puts it live in a minute or two; the link works from then on.' : `Committed but not pushed: ${r.error || 'nothing changed'}`;
+      } catch (e) {
+        $('shareMsg').textContent = 'Could not: ' + e.message;
+      } finally {
+        share.busy = false;
+        const msg = $('shareMsg').textContent;
+        await openShare();
+        $('shareMsg').textContent = msg;
+      }
+    }
+    $('shareBtn').hidden = !(ply && ply.startsWith('/files/library/'));
+    $('shareBtn').onclick = () => ($('share').classList.contains('shown') ? $('share').classList.remove('shown') : openShare());
+    $('shareClose').onclick = () => $('share').classList.remove('shown');
+    $('sharePublish').onclick = () => {
+      if (!share.st) return;
+      const again = !!share.st.published;
+      if (!again && !confirm('Put this splat on the club\'s public GitHub site? Anyone with the link can view it, and it stays in the repository\'s history.')) return;
+      sharePost('/api/publish', { ply, title: $('shareTitle').value, credit: $('shareCredit').value }, again ? 'Updating: making the copy, then pushing it to GitHub (up to a minute)…' : 'Publishing: making the copy, then pushing it to GitHub (up to a minute)…');
+    };
+    $('shareRemove').onclick = () => confirm('Take this splat off the club site? (It stays in the repository\'s history.)') && sharePost('/api/publish/remove', { ply }, 'Taking it off the site…');
+    $('shareCopy').onclick = async () => {
+      const u = share.st && share.st.published && share.st.published.url;
+      if (!u) return;
+      try {
+        await navigator.clipboard.writeText(u);
+        toast('Link copied');
+      } catch {
+        prompt('Copy the link:', u);
+      }
+    };
 
     // ------------------------------------------------------------------ loop & buttons
     let last = performance.now();

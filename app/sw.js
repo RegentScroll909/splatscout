@@ -1,5 +1,5 @@
 // Offline support: cache the app shell so SplatScout opens in basements with no signal.
-const CACHE = 'splatscout-v14';
+const CACHE = 'splatscout-v15';
 const SHELL = [
   './', 'index.html', 'manifest.webmanifest', 'css/app.css', 'icons/icon.svg', 'icons/icon-192.png', 'icons/icon-512.png',
   'js/main.js', 'js/ui/dom.js', 'js/ui/home.js', 'js/ui/setup.js', 'js/ui/captureScreen.js', 'js/ui/review.js', 'js/ui/learn.js', 'js/ui/settingsScreen.js',
@@ -27,6 +27,8 @@ self.addEventListener('activate', (e) => {
 // Network first (so updates arrive), falling back to the cache when offline.
 self.addEventListener('fetch', (e) => {
   if (e.request.method !== 'GET' || new URL(e.request.url).origin !== location.origin) return;
+  // Shared splats (tens of MB each) and their pages go straight to the network: kept out of the phone's cache.
+  if (/\/(splats\/|splats\.html|view\.html)/.test(new URL(e.request.url).pathname)) return;
   e.respondWith(
     fetch(e.request)
       .then((r) => {

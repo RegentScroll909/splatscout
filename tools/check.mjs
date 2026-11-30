@@ -1498,6 +1498,57 @@ await (async () => {
   console.log('  ok COLMAP\'s matcher: stopped by chance, it is sent on from where it stopped (three tries; not when cancelled)');
 })();
 
+const { matchAgreement, lapsApart } = await import('../station/lib/colmap.mjs');
+await (async () => {
+  // A solve that came apart lap by lap: a real scan's model ("Tezt7") looked fine at 0.54 px, yet of the matches
+  // between photos taken minutes apart only 1.4% were the same 3-D point (55% for photos taken together), and its
+  // splat ghosted. Here: three photos of a 70-photo capture, the first two taken together, the third much later.
+  const dir = mkdtempSync(join(tmpdir(), 'agree-'));
+  const { DatabaseSync } = await import('node:sqlite');
+  const u32 = (v) => { const b = Buffer.alloc(4); b.writeUInt32LE(v >>> 0); return b; };
+  const f64 = (...v) => { const b = Buffer.alloc(8 * v.length); v.forEach((x, i) => b.writeDoubleLE(x, 8 * i)); return b; };
+  const u64 = (v) => { const b = Buffer.alloc(8); b.writeBigUInt64LE(BigInt(v)); return b; };
+  // Each photo: which 3-D point (or none, -1) each of its 100 features became.
+  const writeModel = (sub, photos) => {
+    const d = join(dir, sub);
+    mkdirSync(d);
+    const parts = [u64(photos.length)];
+    for (const [id, name, p3d] of photos) {
+      parts.push(u32(id), f64(1, 0, 0, 0, 0, 0, 0), u32(1), Buffer.from(name + '\0'), u64(p3d.length));
+      for (const p of p3d) parts.push(f64(0, 0), p < 0 ? Buffer.alloc(8, 0xff) : u64(p));
+    }
+    writeFileSync(join(d, 'images.bin'), Buffer.concat(parts));
+    return d;
+  };
+  const db = join(dir, 'database.db');
+  const sq = new DatabaseSync(db);
+  sq.exec('create table images (image_id integer primary key, name text); create table two_view_geometries (pair_id integer primary key, rows integer, cols integer, data blob)');
+  for (let i = 1; i <= 70; i++) sq.prepare('insert into images values (?, ?)').run(i, `${String(i).padStart(4, '0')}.jpg`);
+  const matches = (n) => { const b = Buffer.alloc(8 * n); for (let k = 0; k < n; k++) { b.writeUInt32LE(k, 8 * k); b.writeUInt32LE(k, 8 * k + 4); } return b; };
+  for (const [a, b] of [[1, 2], [1, 70]]) sq.prepare('insert into two_view_geometries values (?, ?, 2, ?)').run(a * 2147483647 + b, 100, matches(100));
+  sq.close();
+  const range = (f) => Array.from({ length: 100 }, (_, k) => f(k));
+  const first = range((k) => k), second = range((k) => (k < 80 ? k : -1));
+  // Came apart: the later photo's features became points of their own.
+  const apart = await matchAgreement(db, writeModel('apart', [[1, '0001.jpg', first], [2, '0002.jpg', second], [70, '0070.jpg', range((k) => (k < 2 ? k : 1000 + k))]]));
+  assert.deepEqual([apart.far, apart.near, apart.farPairs, apart.nearPairs], [0.02, 0.8, 1, 1]);
+  assert.ok(lapsApart(apart, { minPairs: 1 }), 'far photos share 2% of their matches, near ones 80%: came apart');
+  assert.ok(!lapsApart(apart), 'but one far pair is too few to say');
+  // Held together: the later photo sees the same points.
+  const held = await matchAgreement(db, writeModel('held', [[1, '0001.jpg', first], [2, '0002.jpg', second], [70, '0070.jpg', range((k) => (k < 90 ? k : -1))]]));
+  assert.equal(held.far, 0.9);
+  assert.ok(!lapsApart(held, { minPairs: 1 }));
+  // A text model (COLMAP writes binary; this is the AR model the phone exports) can't be checked here.
+  mkdirSync(join(dir, 'text'));
+  writeFileSync(join(dir, 'text', 'images.txt'), '# images\n');
+  assert.equal(await matchAgreement(db, join(dir, 'text')), null);
+  // The thresholds against the club's real AR-pose solves: these two came apart, the others held.
+  const real = (far, near) => lapsApart({ far, near, farPairs: 1000, nearPairs: 1000 });
+  assert.deepEqual([real(0.014, 0.549), real(0.055, 0.393), real(0.241, 0.644), real(0.356, 0.508), real(0.948, 0.925)], [true, true, false, false, false]);
+  passed++;
+  console.log('  ok camera solve: laps that came apart (photos minutes apart that see the same things not sharing points) are found');
+})();
+
 const { solveKey, saveSolve, savedSolve } = await import('../station/lib/pipeline.mjs');
 await (async () => {
   // Processing a capture again uses the camera solve its last run left, when nothing it was made from changed.
@@ -1867,6 +1918,56 @@ await (async () => {
   console.log('  ok club (PC): scans with what this PC made of them, approve (points, mission bonus, campus map) or not (the member reads why), missions, invites, members, restricted places');
 })();
 
+
+await (async () => {
+  // The scan archive (C:\\splats on the club PC): every capture kept for good, by building, to back up. With it, a
+  // reviewed scan can be freed from the club's cloud and a job deleted from History without losing the photos.
+  const A = await import('../station/lib/archive.mjs');
+  const dir = mkdtempSync(join(tmpdir(), 'archive-')), arch = join(dir, 'splats');
+  mkdirSync(join(dir, 'jobs', 'j1', 'source'), { recursive: true });
+  const zip = join(dir, 'jobs', 'j1', 'source', 'Hayden_Library_Tezt7_20261130_club-e28e6731.zip');
+  writeFileSync(zip, 'zip bytes');
+  assert.equal(A.archiveFolder('Hayden Library: "East"'), 'Hayden Library_ _East_', 'no characters Windows refuses');
+  assert.equal(A.archiveFolder(''), 'Unsorted');
+  const r = A.archiveFile(arch, zip, 'Hayden Library');
+  assert.equal(r.path, join(arch, 'Hayden Library', 'Hayden_Library_Tezt7_20261130_club-e28e6731.zip'));
+  assert.ok(r.how === 'linked' || r.how === 'copied', r.how);
+  assert.equal(A.archiveFile(arch, zip, 'Hayden Library').how, 'there', 'kept already: nothing to do');
+  // The job is deleted: the archive's copy stays, whole.
+  rmSync(join(dir, 'jobs', 'j1'), { recursive: true });
+  assert.equal(readFileSync(r.path, 'utf8'), 'zip bytes');
+  // Another capture with the same name but other bytes is kept beside it, not over it.
+  mkdirSync(join(dir, 'jobs', 'j2', 'source'), { recursive: true });
+  const other = join(dir, 'jobs', 'j2', 'source', 'Hayden_Library_Tezt7_20261130_club-e28e6731.zip');
+  writeFileSync(other, 'other bytes');
+  assert.equal(A.archiveFile(arch, other, 'Hayden Library').path, join(arch, 'Hayden Library', 'Hayden_Library_Tezt7_20261130_club-e28e6731_2.zip'));
+  assert.equal(readFileSync(r.path, 'utf8'), 'zip bytes', 'the first one untouched');
+  assert.throws(() => A.archiveFile(arch, join(dir, 'notes.txt'), 'Hayden Library'), /Not a capture/);
+  // Every job's capture at once (the ones from before the archive): merges are other jobs' captures, so skipped.
+  mkdirSync(join(dir, 'jobs', 'j3', 'source'), { recursive: true });
+  const video = join(dir, 'jobs', 'j3', 'source', 'Lobby walk.mp4');
+  // A merge's own copy of j2's capture, named as merges name them.
+  mkdirSync(join(dir, 'jobs', 'j4', 'source'), { recursive: true });
+  const merged = join(dir, 'jobs', 'j4', 'source', '1_Hayden_Library_Tezt7_20261130_club-e28e6731.zip');
+  writeFileSync(merged, 'other bytes');
+  writeFileSync(video, 'video bytes');
+  const jobs = [
+    { id: 'j2', building: 'Hayden Library', source: { kind: 'zip', file: other } },
+    { id: 'j3', building: 'Memorial Union', source: { kind: 'video', file: video } },
+    { id: 'j4', building: 'Hayden Library', source: { kind: 'merge', parts: [{ kind: 'zip', file: merged }] } },
+    { id: 'j5', building: 'Gone', source: { kind: 'zip', file: join(dir, 'jobs', 'j5', 'gone.zip') } },
+  ];
+  const all = A.archiveJobs(arch, jobs);
+  assert.deepEqual([all.linked + all.copied, all.there, all.failed.length], [1, 2, 0], `the video goes in; j2 and the merge's copy of it are in already: ${JSON.stringify(all)}`);
+  assert.deepEqual(A.archiveList(arch).map((x) => [x.building, x.name]).sort(), [['Hayden Library', 'Hayden_Library_Tezt7_20261130_club-e28e6731.zip'], ['Hayden Library', 'Hayden_Library_Tezt7_20261130_club-e28e6731_2.zip'], ['Memorial Union', 'Lobby walk.mp4']]);
+  assert.deepEqual(A.archiveStats(arch), { dir: arch, count: 3, bytes: 9 + 11 + 11 });
+  assert.deepEqual(A.archiveStats(join(dir, 'nowhere')), { dir: join(dir, 'nowhere'), count: 0, bytes: 0 });
+  // A copy across drives is checked byte for byte before it counts.
+  assert.ok(A.sameFile(other, A.archiveList(arch).find((x) => x.name.endsWith('_2.zip')).path) && !A.sameFile(zip.replace('j1', 'j2'), r.path));
+  passed++;
+  console.log('  ok scan archive: every capture kept by building (hard-linked or checked copies), outliving its job; the club page names it as this PC\'s copy');
+})();
+
 // ---------------------------------------------------------------- club: room in the cloud
 // A scan's files stay in the club's cloud storage after SplatStation imports it (the free plan has about 1 GB).
 // The Club page says how full it is, and frees a reviewed scan's copy there when the reviewer asks: the files
@@ -1980,6 +2081,18 @@ await (async () => {
   assert.deepEqual((await scanRow(up.id)).zip, { name: leaf(kept), in: 'job' });
   jobs = [];
   assert.equal((await scanRow(up.id)).zip, null);
+  // Kept in the scan archive, though, the ZIP outlives its job: that copy is the one named (with the folder).
+  cfg.dirs.archive = join(dir, 'splats');
+  const { archiveFile } = await import('../station/lib/archive.mjs');
+  const archived = archiveFile(cfg.dirs.archive, kept, 'Hayden Library').path;
+  jobs = [{ id: 'j1', status: 'done', source: { kind: 'zip', file: kept, name: leaf(kept) } }];
+  assert.deepEqual((await scanRow(up.id)).zip, { name: leaf(kept), in: 'archive', dir: cfg.dirs.archive }, 'the archive is named before the job');
+  jobs = [];
+  fsx.rmSync(kept);
+  assert.ok(existsSync(archived), 'deleting the job\'s file leaves the archive\'s');
+  assert.deepEqual((await scanRow(up.id)).zip, { name: leaf(kept), in: 'archive', dir: cfg.dirs.archive });
+  fsx.renameSync(archived, kept); // as it was, for what follows
+  delete cfg.dirs.archive;
   // A ZIP only counts when its manifest names this scan: another scan's can carry the same eight characters in its name.
   const alike = new ZipWriter();
   await alike.add('x/splatscout.json', JSON.stringify({ capture: {}, club: { id: `${up.id.slice(0, 8)}-0000-4000-8000-00000000abcd` } }));
@@ -2704,6 +2817,91 @@ await (async () => {
   assert.equal(turned.length, 4, 'the see-through one is always left out');
   passed++;
   console.log('  ok building view: lighter copies of a splat (the most important splats in its box, levelled, as .splat rows)');
+})();
+
+await (async () => {
+  // Sharing a splat on the club's GitHub Pages site: a lighter copy in app/splats/<name>/, listed in index.json,
+  // committed on its own and pushed. Here the repository's "GitHub" is a local bare repository (git's insteadOf).
+  const PUB = await import('../station/lib/publish.mjs');
+  assert.equal(PUB.pagesUrl('https://github.com/RegentScroll909/splatscout.git'), 'https://regentscroll909.github.io/splatscout/');
+  assert.equal(PUB.pagesUrl('git@github.com:club/club.github.io.git'), 'https://club.github.io/');
+  assert.equal(PUB.pagesUrl('https://gitlab.com/club/site.git'), null, 'not GitHub: no Pages site');
+  const info = { building: 'Hayden Library Concourse', room: 'Tezt7 (east)', created: '2026-11-29T22:59:00Z' };
+  assert.equal(PUB.shareName(info), 'hayden-library-concourse-tezt7-east-2026-11-29');
+  assert.equal(PUB.shareName(info, new Set(['hayden-library-concourse-tezt7-east-2026-11-29'])), 'hayden-library-concourse-tezt7-east-2026-11-29-2', 'a name already taken gets a number');
+  assert.equal(PUB.shareName({ building: 'Café Ñandú', room: '' }).startsWith('cafe-nandu-'), true, 'plain letters only');
+
+  const sh = (cwd, ...a) => execFileSync('git', a, { cwd, stdio: ['ignore', 'pipe', 'pipe'] }).toString().trim();
+  const top = mkdtempSync(join(tmpdir(), 'pub-')), remote = join(top, 'remote.git'), root = join(top, 'repo');
+  sh(top, 'init', '-q', '--bare', '-b', 'main', remote);
+  mkdirSync(root);
+  sh(root, 'init', '-q', '-b', 'main');
+  for (const [k, v] of [['user.email', 'test@example.com'], ['user.name', 'Test'], ['core.autocrlf', 'false'], [`url.${remote}.insteadOf`, 'https://github.com/club/scout.git']]) sh(root, 'config', k, v);
+  sh(root, 'remote', 'add', 'origin', 'https://github.com/club/scout.git');
+  mkdirSync(join(root, 'app', 'splats'), { recursive: true });
+  writeFileSync(join(root, 'app', 'splats', 'index.json'), '{"splats": []}\n');
+  writeFileSync(join(root, 'README.md'), 'first\n');
+  sh(root, 'add', '-A');
+  sh(root, 'commit', '-qm', 'init');
+  sh(root, 'push', '-q', 'origin', 'main');
+  // A library splat (five splats, one of them nearly see-through) with its info.
+  const props = ['x', 'y', 'z', 'f_dc_0', 'f_dc_1', 'f_dc_2', 'opacity', 'scale_0', 'scale_1', 'scale_2', 'rot_0', 'rot_1', 'rot_2', 'rot_3'];
+  const five = [[0.2, 0.1, -0.3, 0.9, 0.08], [0.5, 0.5, 0.5, 0.6, 0.01], [5, 0, 0, 0.95, 0.3], [0, 0, 0.1, 0.01, 0.2], [-0.4, 0.2, 0.6, 0.7, 0.05]];
+  const body = Buffer.alloc(five.length * props.length * 4);
+  five.forEach(([x, y, z, a, s], i) => [x, y, z, 1, -0.5, 0, Math.log(a / (1 - a)), Math.log(s), Math.log(s / 2), Math.log(s / 4), 1, 0, 0, 0].forEach((v, k) => body.writeFloatLE(v, (i * props.length + k) * 4)));
+  const lib = join(top, 'library', 'Hayden', 'Tezt7', 'stamp');
+  mkdirSync(lib, { recursive: true });
+  writeFileSync(join(lib, 'scene.ply'), Buffer.concat([Buffer.from(`ply\nformat binary_little_endian 1.0\nelement vertex ${five.length}\n${props.map((p) => `property float ${p}\n`).join('')}end_header\n`, 'latin1'), body]));
+  writeFileSync(join(lib, 'thumb.jpg'), Buffer.from([0xff, 0xd8, 0xff, 0xd9]));
+  writeFileSync(join(lib, 'info.json'), JSON.stringify({ ...info, photos: 409, view: { position: [1, 0, 2], lookAt: [0, 0, 0], up: [0, 1, 0] } }));
+  // Other work in progress in the folder (changed and staged): publishing must leave it alone.
+  writeFileSync(join(root, 'README.md'), 'work in progress\n');
+  sh(root, 'add', 'README.md');
+  assert.ok((await PUB.repoState(root)).ok);
+  const share = await PUB.writeShare({ root, folder: lib, title: 'Tezt7, Hayden', credit: 'ASU 3D Campus Club' });
+  assert.equal(share.name, 'hayden-library-concourse-tezt7-east-2026-11-29');
+  const meta = JSON.parse(readFileSync(join(root, 'app', 'splats', share.name, 'splat.json'), 'utf8'));
+  assert.deepEqual([meta.title, meta.credit, meta.splats, meta.original, meta.files.full.file, meta.files.light, meta.thumb, meta.view.up], ['Tezt7, Hayden', 'ASU 3D Campus Club', 4, 5, 'scene.splat', undefined, 'thumb.jpg', [0, 1, 0]], 'a small splat gets no lighter copy; the see-through splat is left out');
+  assert.equal(readFileSync(join(root, 'app', 'splats', share.name, 'scene.splat')).length, 4 * 32);
+  const r = await PUB.commitAndPush(root, share.files, 'Publish splat: Tezt7');
+  assert.ok(r.pushed && r.commit, JSON.stringify(r));
+  assert.deepEqual(sh(root, 'show', '--name-only', '--format=', 'HEAD').split('\n').sort(),
+    ['scene.splat', 'splat.json', 'thumb.jpg'].map((f) => `app/splats/${share.name}/${f}`).concat('app/splats/index.json'), 'only the splat went in');
+  assert.equal(sh(remote, 'rev-parse', 'main'), sh(root, 'rev-parse', 'HEAD'), 'and it is on "GitHub"');
+  assert.equal(sh(root, 'diff', '--cached', '--name-only'), 'README.md', 'the work in progress is still staged, not committed');
+  assert.deepEqual(PUB.readIndex(root).splats.map((s) => s.name), [share.name]);
+  // Publishing would push other unpushed work too: refused, nothing committed.
+  sh(root, 'commit', '-qm', 'local work');
+  const again = await PUB.writeShare({ root, folder: lib, title: 'Tezt7 again' });
+  await assert.rejects(PUB.commitAndPush(root, again.files, 'Publish splat'), /1 commit not on GitHub yet/);
+  await PUB.restorePaths(root, again.files);
+  assert.equal(JSON.parse(readFileSync(join(root, 'app', 'splats', share.name, 'splat.json'), 'utf8')).title, 'Tezt7, Hayden', 'the refused copy was put back as it was');
+  sh(root, 'reset', '-q', '--soft', 'HEAD~1');
+  // GitHub has moved on: refused until it's pulled.
+  const other = join(top, 'other');
+  sh(top, 'clone', '-q', '-b', 'main', remote, other);
+  for (const [k, v] of [['user.email', 'o@example.com'], ['user.name', 'O']]) sh(other, 'config', k, v);
+  writeFileSync(join(other, 'NEWS.md'), 'news\n');
+  sh(other, 'add', 'NEWS.md');
+  sh(other, 'commit', '-qm', 'news');
+  sh(other, 'push', '-q', 'origin', 'main');
+  await assert.rejects(PUB.commitAndPush(root, PUB.removeShare(root, share.name), 'Unpublish'), /GitHub has 1 commit this PC doesn't/);
+  sh(root, 'restore', '--source=HEAD', '--staged', '--worktree', '--', 'app/splats');
+  sh(root, 'pull', '-q', '--no-rebase', 'origin', 'main');
+  // Unpublished: the folder and its entry go in one commit.
+  const gone = await PUB.commitAndPush(root, PUB.removeShare(root, share.name), 'Unpublish splat: Tezt7');
+  assert.ok(gone.pushed);
+  assert.ok(!existsSync(join(root, 'app', 'splats', share.name)) && PUB.readIndex(root).splats.length === 0);
+  // Not on main, or not a GitHub repository: nothing to publish to.
+  sh(root, 'checkout', '-q', '-b', 'side');
+  assert.match((await PUB.repoState(root)).problem, /branch side/);
+  sh(root, 'checkout', '-q', 'main');
+  sh(root, 'remote', 'set-url', 'origin', 'https://gitlab.com/club/scout.git');
+  assert.match((await PUB.repoState(root)).problem, /isn't a GitHub repository/);
+  // The sizes it keeps to (GitHub refuses files over 100 MB; a Pages site is 1 GB at most).
+  assert.ok(PUB.FULL_MAX * 32 < 50 * 1048576 && PUB.SITE_BUDGET < 1024 * 1048576);
+  passed++;
+  console.log('  ok sharing a splat: a lighter copy on the club site, committed alone and pushed; refused when it would push other work or GitHub moved on');
 })();
 
 globalThis.fetch = realFetch;
