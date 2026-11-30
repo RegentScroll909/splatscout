@@ -460,7 +460,9 @@ so SplatStation keeps the shared splats under 800 MB, about 15 big ones. Everyth
 history even after it's unpublished (and the repository is public), so share the splats worth sharing, and check
 first that they show no people, screens or papers. It won't push anything but the splat: it refuses while `main`
 has other commits not on GitHub, or GitHub has commits this PC doesn't, or the folder isn't on `main`
-(`station/lib/publish.mjs`). Shared copies have no view-dependent colour (the `.splat` format keeps one colour per
+(`station/lib/publish.mjs`). It pushes with this PC's git and its saved GitHub sign-in, running the git in
+`C:\Program Files\Git` when the PATH SplatStation was started with has none: on the club PC, programs started from
+the desktop get a PATH without Git's folder, and the first try said "git isn't installed". Shared copies have no view-dependent colour (the `.splat` format keeps one colour per
 splat), so shiny surfaces look a little flatter than in SplatStation's viewer. The viewer page (`app/view.html`) uses
 the same renderer as SplatStation's, from jsDelivr; the app's offline cache leaves the splats out.
 
@@ -554,6 +556,7 @@ log says how much of each part was joined.
 - Brush v0.3 (`C:\Tools\Brush\brush_app.exe`, from github.com/ArthurBrussee/brush releases).
 - ffmpeg (video and 360° video input only).
 - adb (USB import only).
+- Git for Windows (sharing splats only; `C:\Program Files\Git`, found there even when it's missing from PATH).
 
 ## 4. What was tested, and what still needs your Pixel
 
@@ -596,8 +599,8 @@ Tested on this PC:
   the last run's snapshots, a silent run said and ended, COLMAP's matcher sent on after it stops by chance, the
   camera solve kept for the next run of the same capture and settings only, a job list that survives a stop
   mid-write, and the PC held awake while there's work), an AR-pose solve whose laps came apart found from COLMAP's
-  own matches, sharing a splat (a lighter copy committed alone and pushed; refused when it would push other work or
-  GitHub has moved on), and the scan archive (every capture kept by building, as a hard link or a checked copy,
+  own matches, sharing a splat (a lighter copy committed alone and pushed, by the git in its install folder when
+  PATH has none; refused when it would push other work or GitHub has moved on), and the scan archive (every capture kept by building, as a hard link or a checked copy,
   outliving its job, and named on the Club page as this PC's copy of the scan). The club checks run against an in-memory stand-in for Supabase
   (`tools/fake-supabase.mjs`; `tools/fake-supabase-server.mjs` serves it so the phone app and SplatStation can be
   tried together; `--demo` fills it with made-up members and scans to try the Campus and Club pages). The database rules themselves are tested on a real Postgres with `tools/sql-test.mjs`

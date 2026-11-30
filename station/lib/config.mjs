@@ -33,7 +33,11 @@ function wingetPackage(prefix, ...rest) {
 
 export function detectTools() {
   const la = process.env.LOCALAPPDATA || '';
+  const pf = process.env.ProgramFiles || 'C:\\Program Files', pf86 = process.env['ProgramFiles(x86)'];
   return {
+    // git, for sharing splats (publish.mjs). Its install folder too: on the club PC, programs started from the desktop
+    // get a PATH without it (the saved system PATH lost Git's folder), and only a terminal opened since has it.
+    git: firstExisting([onPath('git'), win && join(pf, 'Git', 'cmd', 'git.exe'), win && pf86 && join(pf86, 'Git', 'cmd', 'git.exe'), win && la && join(la, 'Programs', 'Git', 'cmd', 'git.exe')]),
     colmap: firstExisting([onPath('colmap'), 'C:\\Tools\\COLMAP\\bin\\colmap.exe', 'C:\\Program Files\\COLMAP\\bin\\colmap.exe']),
     brush: firstExisting([onPath('brush_app'), 'C:\\Tools\\Brush\\brush_app.exe']),
     ffmpeg: firstExisting([onPath('ffmpeg'), join(la, 'Microsoft', 'WinGet', 'Links', 'ffmpeg.exe')]),

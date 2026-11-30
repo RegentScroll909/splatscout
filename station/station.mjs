@@ -24,7 +24,7 @@ import { campusData, saveFloors, saveSize, setSince, publishSummary, savePublish
 import { buildingView, savePlacement, viewPoints, libraryFolderOf, keepCameras, splatPreview } from './lib/placement.mjs';
 import { keepAwake, heldAwake } from './lib/awake.mjs';
 import { writeFileAtomic, readList } from './lib/files.mjs';
-import { writeShare, removeShare, commitAndPush, restorePaths, repoState, siteUsage, estimate, readIndex, SITE_BUDGET } from './lib/publish.mjs';
+import { writeShare, removeShare, commitAndPush, restorePaths, repoState, siteUsage, estimate, readIndex, SITE_BUDGET, useGit } from './lib/publish.mjs';
 import { archiveFile, archiveJobs, archiveStats } from './lib/archive.mjs';
 
 const HERE = dirname(fileURLToPath(import.meta.url));
@@ -38,6 +38,7 @@ const WEB = join(HERE, 'web');
 const args = Object.fromEntries(process.argv.slice(2).map((a) => a.replace(/^--/, '').split('=')).map(([k, v]) => [k, v ?? true]));
 const cfg = loadConfig(args.dir ? { workDir: args.dir } : {});
 if (args.port) cfg.port = +args.port;
+useGit(cfg.tools.git); // sharing runs the git found where it's installed, whatever this process's PATH says
 
 // ------------------------------------------------------------------------------------ jobs
 const JOBS_FILE = join(cfg.workDir, 'jobs.json');
@@ -1010,7 +1011,8 @@ server.listen(cfg.port, () => {
   console.log(`  Library:    ${cfg.dirs.library}`);
   console.log(`  COLMAP:     ${cfg.tools.colmap || 'NOT FOUND'}`);
   console.log(`  Brush:      ${cfg.tools.brush || 'NOT FOUND'}`);
-  console.log(`  adb:        ${cfg.tools.adb || 'not found (USB auto-import off)'}\n`);
+  console.log(`  adb:        ${cfg.tools.adb || 'not found (USB auto-import off)'}`);
+  console.log(`  git:        ${cfg.tools.git || 'not found (sharing splats is off)'}\n`);
   console.log(`  Scans kept:  ${cfg.dirs.archive}\n`);
   for (const note of startNotes) say(note);
   // Captures received before the scan archive existed (or while it couldn't be written to) go in now.

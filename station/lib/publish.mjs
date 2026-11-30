@@ -132,8 +132,17 @@ export function removeShare(root, name) {
 }
 
 // ------------------------------------------------------------------------------------ git
+let GIT = 'git';
+/**
+ * Run this git (its full path, from config.mjs's detectTools) rather than whichever git is on PATH: started from the
+ * desktop, SplatStation gets a PATH that may not have git though it's installed. None given: PATH's.
+ */
+export function useGit(file) {
+  GIT = file || 'git';
+}
+
 const git = (root, args, { timeout = 120000 } = {}) => new Promise((resolve, reject) => {
-  execFile('git', args, { cwd: root, windowsHide: true, timeout, maxBuffer: 16 << 20 }, (err, stdout, stderr) => {
+  execFile(GIT, args, { cwd: root, windowsHide: true, timeout, maxBuffer: 16 << 20 }, (err, stdout, stderr) => {
     if (err) {
       const why = (stderr || stdout || err.message).toString().trim().split('\n').filter(Boolean).slice(-2).join(' ');
       reject(Object.assign(new Error(why || err.message), { code: err.code === 'ENOENT' ? 'no-git' : err.code }));
@@ -147,6 +156,8 @@ const git = (root, args, { timeout = 120000 } = {}) => new Promise((resolve, rej
  * @returns {Promise<{ok: boolean, branch: string|null, url: string|null, ahead: number, problem: string|null}>}
  */
 export async function repoState(root) {
+  // (A missing folder would otherwise come back from git as "not found", like git itself.)
+  if (!existsSync(root)) return { ok: false, branch: null, url: null, ahead: 0, problem: `SplatStation's copy of the repository isn't there (${root}).` };
   try {
     const branch = await git(root, ['rev-parse', '--abbrev-ref', 'HEAD']);
     // The remote as configured (`remote get-url` would show it rewritten by any insteadOf setting).
@@ -158,7 +169,7 @@ export async function repoState(root) {
           : null;
     return { ok: !problem, branch, url, ahead, problem };
   } catch (e) {
-    return { ok: false, branch: null, url: null, ahead: 0, problem: e.code === 'no-git' ? 'git isn\'t installed on this PC (or not on PATH).' : `This folder isn't a git repository SplatStation can use (${e.message}).` };
+    return { ok: false, branch: null, url: null, ahead: 0, problem: e.code === 'no-git' ? 'git wasn\'t found on this PC. Install Git for Windows (git-scm.com), or put the path of git.exe in station.config.json under tools.git, then restart SplatStation.' :`This folder isn't a git repository SplatStation can use (${e.message}).` };
   }
 }
 

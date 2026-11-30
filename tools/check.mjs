@@ -2857,13 +2857,28 @@ await (async () => {
   // Other work in progress in the folder (changed and staged): publishing must leave it alone.
   writeFileSync(join(root, 'README.md'), 'work in progress\n');
   sh(root, 'add', 'README.md');
-  assert.ok((await PUB.repoState(root)).ok);
-  const share = await PUB.writeShare({ root, folder: lib, title: 'Tezt7, Hayden', credit: 'ASU 3D Campus Club' });
+  // Started from the club PC's desktop, SplatStation got a PATH without git, though git is installed ("git isn't
+  // installed", Nov 2026). It runs the git config.mjs finds in its install folder instead. Here PATH has no git at all.
+  const { detectTools } = await import('../station/lib/config.mjs');
+  const gitOnPath = detectTools().git, PATH = process.env.PATH;
+  let share, r;
+  process.env.PATH = join(top, 'no-tools');
+  try {
+    PUB.useGit(null);
+    assert.match((await PUB.repoState(root)).problem, /git wasn't found on this PC/);
+    const gitExe = detectTools().git;
+    if (process.platform === 'win32' && existsSync(join(process.env.ProgramFiles || 'C:\\Program Files', 'Git', 'cmd', 'git.exe'))) assert.match(gitExe || '', /Git[\\/]cmd[\\/]git\.exe$/i, 'found in its install folder');
+    PUB.useGit(gitExe || gitOnPath);
+    assert.ok((await PUB.repoState(root)).ok);
+    share = await PUB.writeShare({ root, folder: lib, title: 'Tezt7, Hayden', credit: 'ASU 3D Campus Club' });
+    r = await PUB.commitAndPush(root, share.files, 'Publish splat: Tezt7');
+  } finally {
+    process.env.PATH = PATH;
+  }
   assert.equal(share.name, 'hayden-library-concourse-tezt7-east-2026-11-29');
   const meta = JSON.parse(readFileSync(join(root, 'app', 'splats', share.name, 'splat.json'), 'utf8'));
   assert.deepEqual([meta.title, meta.credit, meta.splats, meta.original, meta.files.full.file, meta.files.light, meta.thumb, meta.view.up], ['Tezt7, Hayden', 'ASU 3D Campus Club', 4, 5, 'scene.splat', undefined, 'thumb.jpg', [0, 1, 0]], 'a small splat gets no lighter copy; the see-through splat is left out');
   assert.equal(readFileSync(join(root, 'app', 'splats', share.name, 'scene.splat')).length, 4 * 32);
-  const r = await PUB.commitAndPush(root, share.files, 'Publish splat: Tezt7');
   assert.ok(r.pushed && r.commit, JSON.stringify(r));
   assert.deepEqual(sh(root, 'show', '--name-only', '--format=', 'HEAD').split('\n').sort(),
     ['scene.splat', 'splat.json', 'thumb.jpg'].map((f) => `app/splats/${share.name}/${f}`).concat('app/splats/index.json'), 'only the splat went in');
@@ -2901,7 +2916,7 @@ await (async () => {
   // The sizes it keeps to (GitHub refuses files over 100 MB; a Pages site is 1 GB at most).
   assert.ok(PUB.FULL_MAX * 32 < 50 * 1048576 && PUB.SITE_BUDGET < 1024 * 1048576);
   passed++;
-  console.log('  ok sharing a splat: a lighter copy on the club site, committed alone and pushed; refused when it would push other work or GitHub moved on');
+  console.log('  ok sharing a splat: a lighter copy on the club site, committed alone and pushed (by the git in its install folder when PATH has none); refused when it would push other work or GitHub moved on');
 })();
 
 globalThis.fetch = realFetch;
