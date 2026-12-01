@@ -114,13 +114,15 @@ export async function captureScreen(root, { captureId, navigate }) {
     h('button.btn.hud-interactive.done-btn', { onclick: () => finishBounds() }, 'Done ', cornerCount),
   );
 
-  // Tools (AR): scan area, skip a spot, guide on/off, re-align.
+  // Tools (AR): scan area, close-up, skip a spot, guide on/off, re-align.
   const tool = (name, label, title, onclick) => h('button.tool.hud-interactive', { onclick, title, 'aria-label': title }, icon(name), h('span.tool-label', label));
   const skipBtn = tool('skip', 'Skip', 'Stop counting a surface (windows, mirrors)', () => toggleSkipMode());
   const guideBtn = tool('route', 'Guide', 'Show or hide the path', () => toggleGuide());
+  const closeupBtn = tool('zoom', 'Close-up', 'Make a sign or label readable: aim the centre cross at it, then tap', () => toggleCloseUp());
   const tools = h(
     'div.tools' + (tracked6 ? '' : '.hidden'),
     tool('area', 'Area', 'Mark the scan area', () => redrawBounds()),
+    closeupBtn,
     skipBtn,
     guideBtn,
     tool('align', 'Align', 'Re-align with the scan (when the dots don\'t sit on the surfaces)', () => realign()),
@@ -702,6 +704,22 @@ export async function captureScreen(root, { captureId, navigate }) {
     toast('Skipped. On to the next spot.');
   }
 
+  // Close-up: photos from about 60 cm of what the centre cross is on (core/closeup.js); tapped again, it stops.
+  function toggleCloseUp() {
+    if (!session || session.boundsDraft) return;
+    if (skipMode) setSkipMode(false);
+    if (session.closeup || session.closeupWanted) {
+      session.cancelCloseUp();
+      return;
+    }
+    if (!session.requestCloseUp()) {
+      toast('Close-ups need AR tracking.');
+      return;
+    }
+    feedback();
+    toast('Close-up: measuring what the centre cross is on…', 1500);
+  }
+
   function onEvent(e) {
     if (e.type === 'passComplete') {
       if (settings.sounds) chime();
@@ -766,6 +784,18 @@ export async function captureScreen(root, { captureId, navigate }) {
       toast(`Position corrected by ${e.cm} cm`);
     } else if (e.type === 'spotSkipped') {
       toast('Skipped a spot that couldn\'t be reached');
+    } else if (e.type === 'closeupStarted') {
+      buzz(30);
+      toast(`Close-up: ${e.views} photos from about 60 cm (it's ${e.dist.toFixed(1)} m away). Follow the markers; tap Close-up again to stop.`, 5000);
+      say('Close-up. Walk to the marker.');
+    } else if (e.type === 'closeupFailed') {
+      toast('Nothing measured under the centre cross. Aim it at the sign (within 6 m) and tap Close-up again.', 5000);
+    } else if (e.type === 'closeupDone') {
+      if (!e.cancelled && settings.sounds) chime();
+      buzz(e.cancelled ? 20 : [20, 40, 20]);
+      const kept = `${e.photos} photo${e.photos === 1 ? '' : 's'}`;
+      toast(e.cancelled ? (e.photos ? `Close-up stopped: its ${kept} are kept.` : 'Close-up stopped.') : `Close-up done: ${kept}. Back to ${session.pass.name}.`, 4000);
+      if (!e.cancelled) say('Close-up done.');
     }
   }
 
@@ -812,9 +842,11 @@ export async function captureScreen(root, { captureId, navigate }) {
     if (marking) cornerCount.textContent = `(${session.boundsDraft.corners.length})`;
     mount(readouts, ...Object.values(L.chips || {}).map((c) => h('div.readout.' + c.level, h('span.readout-dot'), h('span.readout-lbl', c.label), h('span.readout-val', c.value))));
     const pass = session.pass;
-    passIdx.textContent = marking ? 'AREA' : `${String(session.passIndex + 1).padStart(2, '0')}/${String(template.passes.length).padStart(2, '0')}`;
-    passName.textContent = marking ? 'Marking the scan area' : searching ? 'Re-aligning' : offer ? 'Tracking lost' : L.part && L.part.no > 1 ? `${pass.name} · part ${L.part.no}` : pass.name;
-    passBar.style.width = Math.round(Math.min(1, L.passProgress || 0) * 100) + '%';
+    const cu = !marking && !searching && !offer ? L.closeup : null; // a close-up being taken
+    closeupBtn.classList.toggle('active', !!(session.closeup || session.closeupWanted));
+    passIdx.textContent = marking ? 'AREA' : cu ? 'CLOSE' : `${String(session.passIndex + 1).padStart(2, '0')}/${String(template.passes.length).padStart(2, '0')}`;
+    passName.textContent = marking ? 'Marking the scan area' : searching ? 'Re-aligning' : offer ? 'Tracking lost' : cu ? `Close-up ${Math.min(cu.done + 1, cu.total)} of ${cu.total}` : L.part && L.part.no > 1 ? `${pass.name} · part ${L.part.no}` : pass.name;
+    passBar.style.width = Math.round(Math.min(1, cu ? cu.done / cu.total : L.passProgress || 0) * 100) + '%';
     if (L.coverage) {
       const v = L.coverage.value;
       const area = session.bounds && session.bounds.poly && L.coverage.kind === 'surfaces';

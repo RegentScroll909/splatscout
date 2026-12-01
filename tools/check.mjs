@@ -824,6 +824,66 @@ test('station picks matching pairs from AR poses (neighbours + loop closures)', 
   assert.ok(pairs.length < (80 * 79) / 2 / 3, 'far fewer pairs than exhaustive');
 });
 
+const { CloseUp, CLOSE_DIST } = await import('../app/js/core/closeup.js');
+const { closeupsOf } = await import('../app/js/data/exporter.js');
+const { closeupLooks } = await import('../station/lib/pipeline.mjs');
+test('close-up: three views of a sign from 60 cm, guided there, each photo counted for its view', () => {
+  // A sign on a wall (z = 0, facing +z) 1.5 m up; the phone 3 m away, off to one side.
+  const cu = new CloseUp({ id: 'c1', point: [1, 1.5, 0], normal: [0, 0, -1], from: [1.5, 1.4, 3], floorY: 0, t: 0 });
+  assert.deepEqual(cu.facing.map((v) => v + 0), [0, 0, 1], 'seen from the side the phone is on');
+  assert.deepEqual(cu.views.map((v) => v.angle), [0, -28, 28], 'straight on, then from either side');
+  for (const v of cu.views) {
+    assert.ok(Math.abs(v3.dist(v.pos, cu.point) - CLOSE_DIST) < 1e-9, 'each view 60 cm from it');
+    assert.ok(v.pos[1] === 1.5 && v.stand[1] === 0, 'the phone at its height, the marker on the floor');
+  }
+  const state = (pos, fwd, t) => cu.update({ pos, fwd, t });
+  const far = state([1.5, 1.4, 3], [0, 0, -1], 1);
+  assert.ok(far.phase === 'walk' && !far.wantPhoto && /walk to the marker/.test(far.instruction.title));
+  const back = state([1, 1.5, 1.0], [0, 0, -1], 2);
+  assert.ok(back.phase === 'go' && back.instruction.title === 'Closer' && back.carrot[2] < 1, 'on its line but 1 m away: closer');
+  const v0 = cu.views[0];
+  assert.ok(state(v0.pos, v0.aim, 3).wantPhoto, 'there and aimed: its photo is due');
+  const skew = [Math.sin(40 * DEG), 0, -Math.cos(40 * DEG)];
+  assert.equal(cu.onPhoto(poseLookDir(v0.pos, skew), 'f0'), null, 'aimed 40° away: not a close-up of it');
+  assert.equal(cu.onPhoto(poseLookDir([1, 1.5, 1.2], [0, 0, -1]), 'f1'), null, '1.2 m away: not close enough');
+  assert.equal(cu.onPhoto(poseLookDir(v0.pos, v0.aim), 'f2'), cu.views[0]);
+  assert.equal(cu.next, cu.views[1], 'on to the next view');
+  const v1 = cu.views[1];
+  assert.ok(!state(cu.views[2].pos, cu.views[2].aim, 4).wantPhoto, "from the other side's marker: not this view");
+  assert.equal(cu.onPhoto(poseLookDir(v1.pos, v1.aim), 'f3'), v1);
+  cu.skip(5);
+  assert.ok(cu.complete && state(v1.pos, v1.aim, 6).complete);
+  assert.deepEqual(cu.record().photos, ['f2', 'f3']);
+  assert.equal(cu.record().skipped, 1);
+  // A sign above a door, 2.6 m up: looked up at from as close as the phone can be held.
+  const hi = new CloseUp({ id: 'c2', point: [0, 2.6, 0], normal: [0, 0, 1], from: [0, 1.4, 2], floorY: 0, t: 0 });
+  assert.ok(hi.views[0].pos[1] === 1.9 && hi.reach > CLOSE_DIST && hi.reach < 0.8);
+  assert.ok(hi.update({ pos: hi.views[0].pos, fwd: hi.views[0].aim, t: 1 }).wantPhoto, 'and its photo counts from there');
+});
+
+test('close-ups in the export, and the station pairs them with the photos that saw the same spot', () => {
+  // The export lists each close-up with its photos' file names; one left out of the export drops from it.
+  const capture = { closeups: [{ id: 'c1', space: 100, point: [0, 1.5, 0], facing: [0, 0, 1], views: 3, photos: ['p1', 'p2', 'gone'] }, { id: 'c2', space: 100, point: [1, 1, 1], photos: ['gone'] }] };
+  const out = closeupsOf(capture, [{ id: 'x' }, { id: 'p1' }, { id: 'p2' }], ['0001.jpg', '0002.jpg', '0003.jpg'], new Map([[100, 1]]));
+  assert.deepEqual(out, [{ id: 'c1', part: 1, space: 100, point: [0, 1.5, 0], facing: [0, 0, 1], views: 3, photos: ['images/0002.jpg', 'images/0003.jpg'] }]);
+  assert.equal(closeupsOf({}, [], []), undefined, 'none: nothing in the manifest');
+  // A walk along a hallway 3 m from a sign at the origin (looking at the wall), then three close-ups of it.
+  const L = [0, 1.5, 0];
+  const frames = Array.from({ length: 40 }, (_, i) => ({ name: `${String(i + 1).padStart(4, '0')}.jpg`, pose: Array.from(poseLookDir([-6 + i * 0.3, 1.5, 3], [0, 0, -1])) }));
+  for (const [k, a] of [0, -28, 28].entries()) {
+    const p = [Math.sin(a * DEG) * 0.6, 1.5, Math.cos(a * DEG) * 0.6];
+    frames.push({ name: `00${41 + k}.jpg`, pose: Array.from(poseLookDir(p, v3.sub(L, p))), look: L });
+  }
+  const pairs = new Set(posePairs(frames, { temporal: 2, spatial: 3 }));
+  const has = (a, b) => pairs.has(`${a} ${b}`) || pairs.has(`${b} ${a}`);
+  assert.ok(has('0021.jpg', '0041.jpg'), 'the close-up and the photo of the sign from 3 m straight in front');
+  assert.ok(has('0017.jpg', '0042.jpg'), 'and one from 1.2 m along the hallway, which sees it too');
+  assert.ok(!has('0001.jpg', '0041.jpg') && !has('0035.jpg', '0043.jpg'), 'not the photos that don\'t see it');
+  // The manifest's close-ups become each photo's `look`, one point shared by a close-up's photos.
+  const looks = closeupLooks({ closeups: [{ point: L.slice(), photos: ['images/0041.jpg', 'images/0042.jpg'] }, { point: [NaN, 0, 0], photos: ['images/0001.jpg'] }] });
+  assert.ok(looks.get('0041.jpg') === looks.get('0042.jpg') && looks.get('0041.jpg')[1] === 1.5 && !looks.has('0001.jpg'));
+});
+
 test('station: AR poses for only some photos (club photos) are matched and numbered the way COLMAP needs', () => {
   const lens = { w: 860, h: 1920, fx: 1374.1, fy: 1374.76, cx: 430, cy: 960 };
   const frames = Array.from({ length: 40 }, (_, i) => {

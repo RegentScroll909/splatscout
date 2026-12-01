@@ -9,6 +9,7 @@ import { MotionWindow, Parallax3DoF, blurRisk } from '../core/motion.js';
 import { heightHint } from '../core/plans.js';
 import { Bounds, polyArea, polyCentroid } from '../core/bounds.js';
 import { Guide } from '../core/guide.js';
+import { CloseUp } from '../core/closeup.js';
 import { Relocalizer } from './relocalizer.js';
 import { spaceOf, boundsFor, mainSpace, framesIn } from '../core/spaces.js';
 import { integrateFrames } from '../core/score.js';
@@ -123,6 +124,11 @@ export class CaptureSession {
     this.lensUntil = 0;
     this.prevMean = null;
     this.target = null; // {point | dir, title, detail, kind}
+    // Close-ups of signs and labels (closeup.js): the one being taken, a tap that waits for the next frame's
+    // centre point, and the finished ones, kept with the capture.
+    this.closeup = null;
+    this.closeupWanted = false;
+    this.closeups = (capture.closeups || []).slice();
     this.stats = {
       activeSec: (capture.stats && capture.stats.activeSec) || 0,
       lostSec: (capture.stats && capture.stats.lostSec) || 0,
@@ -240,6 +246,7 @@ export class CaptureSession {
    */
   startNewPart({ watch = true } = {}) {
     if (!this.reloc) return;
+    if (this.closeup) this._endCloseUp(true); // its point is in the coordinates that are about to go
     const shown = { voxels: this.voxels, space: this.viewSpace, bounds: this.bounds, guide: this.guide };
     // The map to search for: the one shown, or the earlier one this part was still looking for when
     // that's bigger (a short part that never lined up is left to SplatStation).
@@ -297,6 +304,7 @@ export class CaptureSession {
   _linkHome(x) {
     const home = this.home;
     if (!home || !this.reloc) return;
+    if (this.closeup) this._endCloseUp(true); // the view moves to the earlier part's coordinates
     const link = { from: this.space, to: home.space, xf: { yaw: +x.yaw.toFixed(5), t: x.t.map((v) => +v.toFixed(4)) }, at: Date.now() };
     this.capture.links = [...(this.capture.links || []).filter((l) => l.from !== this.space), link];
     const mine = this.frames.filter((f) => f.tracked && f.pose && spaceOf(f, this.capture) === this.space);
@@ -350,6 +358,7 @@ export class CaptureSession {
   }
 
   async stop() {
+    if (this.closeup) this._endCloseUp(true);
     this.recording = false;
     this.keyframer.cancel();
     try {
@@ -364,6 +373,7 @@ export class CaptureSession {
     this.capture.frameCount = this.frames.length;
     this.capture.stats = { ...this.stats };
     this.capture.passIndex = this.passIndex;
+    this.capture.closeups = this.closeups;
     if (this.reloc && this.reloc.log.length) this.capture.alignLog = [...(this.capture.alignLog || []), ...this.reloc.log.splice(0)].slice(-50);
     this.capture.device = {
       ua: navigator.userAgent,
@@ -493,10 +503,76 @@ export class CaptureSession {
     this.capture.boundsBySpace = { ...(this.capture.boundsBySpace || {}), [this.viewSpace]: json };
   }
 
-  /** Skip the spot the guide is currently pointing at. */
+  /** Skip the spot the guide is currently pointing at (a close-up's: that view of it). */
   skipGuideSpot() {
-    if (this.guide) this.guide.skip(this.lastT);
+    if (this.closeup) this.closeup.skip(this.lastT);
+    else if (this.guide) this.guide.skip(this.lastT);
     this.lastGuide = 0;
+  }
+
+  // ------------------------------------------------------------------ close-ups
+
+  /** A close-up of what the centre cross is on (AR only), found from the next frame. False when it can't be. */
+  requestCloseUp() {
+    if (!this.sixdof || this.boundsDraft || this.closeup) return false;
+    this.closeupWanted = true;
+    return true;
+  }
+
+  /** Stop the close-up being taken: the photos it already has stay close-ups. */
+  cancelCloseUp() {
+    this.closeupWanted = false;
+    if (this.closeup) this._endCloseUp(true);
+  }
+
+  /** What the centre cross is on in this frame: the AR hit test, else depth, else the coverage map. */
+  _centreSurface(fi, pos, fwd) {
+    const ok = (p) => {
+      const to = v3.sub(p, pos), d = v3.len(to);
+      return d > 0.25 && d < 6 && v3.dot(v3.scale(to, 1 / d), fwd) > Math.cos(10 * DEG);
+    };
+    if (fi.hit && ok(fi.hit.p)) return { point: fi.hit.p.slice(), normal: fi.hit.n ? fi.hit.n.slice() : null };
+    const g = fi.depth ? fi.depth.grid(5, 5, 0.25, 6) : null;
+    if (g) {
+      let best = null;
+      for (let i = 0; i * 2 < g.uv.length; i++) {
+        const e = (g.uv[2 * i] - 0.5) ** 2 + (g.uv[2 * i + 1] - 0.5) ** 2;
+        if (!best || e < best.e) best = { e, p: [g.xyz[3 * i], g.xyz[3 * i + 1], g.xyz[3 * i + 2]] };
+      }
+      if (best && best.e < 0.05 && ok(best.p)) return { point: best.p, normal: null };
+    }
+    const hit = this.voxels.raycast(pos, fwd, 6, 0.25);
+    return hit && ok(hit.point) ? { point: hit.point, normal: null } : null;
+  }
+
+  _startCloseUp(fi, pos, fwd, t) {
+    const s = this._centreSurface(fi, pos, fwd);
+    if (!s) {
+      this._emit('closeupFailed', { reason: 'nothing' });
+      return;
+    }
+    this.closeup = new CloseUp({ id: uid(), point: s.point, normal: s.normal, from: pos, floorY: this.floorHeight(), t });
+    this.keyframer.cancel();
+    this.lastGuide = 0;
+    this._emit('closeupStarted', { views: this.closeup.views.length, dist: v3.dist(pos, s.point) });
+  }
+
+  /** The close-up is done or stopped: its record goes with the capture, in this part's own coordinates. */
+  _endCloseUp(cancelled) {
+    const cu = this.closeup;
+    this.closeup = null;
+    this.lastGuide = 0;
+    const r = cu.record();
+    const rec = this.recXf;
+    if (rec) {
+      const c = Math.cos(rec.yaw), s = Math.sin(rec.yaw), [x, , z] = r.facing;
+      r.point = Array.from(xfPoints(rec, new Float32Array(r.point)), (v) => Math.round(v * 1000) / 1000);
+      r.facing = [c * x + s * z, 0, -s * x + c * z].map((v) => Math.round(v * 1000) / 1000);
+    }
+    r.space = this.space;
+    r.segment = this.segment;
+    if (r.photos.length) this.closeups.push(r);
+    this._emit('closeupDone', { photos: r.photos.length, done: r.done, views: r.views, cancelled });
   }
 
   /** Best floor height estimate: the scan area's, else AR floor hits, else the coverage map. */
@@ -513,6 +589,10 @@ export class CaptureSession {
   autopilotTarget() {
     // While re-aligning there's no guide target: the practice tour just looks around.
     if (!this.guide || !this.lastPose || this.boundsDraft || (this.reloc && this.reloc.holding)) return null;
+    if (this.closeup) {
+      const v = this.closeup.next;
+      return v ? { pos: v.pos, aim: v.aim } : null;
+    }
     return this.guide.autopilot(posePosition(this.lastPose));
   }
 
@@ -618,6 +698,12 @@ export class CaptureSession {
       this._drawBoundsDraft();
     }
 
+    // Close-up asked for: what the centre cross is on now (it waits while tracking isn't sure where it is).
+    if (this.closeupWanted && tracked6 && !holding) {
+      this.closeupWanted = false;
+      this._startCloseUp(fi, pos, fwd, t);
+    }
+
     // Image analysis at ~10 Hz.
     if (fi.requestAnalysis && !this.analysisPending && t - (this.lastAnalysis ? this.lastAnalysis.t : 0) >= ANALYSIS_INTERVAL) {
       this.analysisPending = true;
@@ -643,6 +729,12 @@ export class CaptureSession {
       const last = this.frames.length ? this.frames[this.frames.length - 1] : null;
       const recent = last && last.segment === this.segment && this.t0 + last.t > t - 1;
       if (!recent && this.rotSpeed < 25) this.keyframer.request();
+    }
+    // A close-up's view: on it, close enough and aimed at the thing.
+    if (canShoot && gs && gs.mode === 'closeup' && gs.wantPhoto && !this.keyframer.forced) {
+      const last = this.frames.length ? this.frames[this.frames.length - 1] : null;
+      const recent = last && last.segment === this.segment && this.t0 + last.t > t - 0.8;
+      if (!recent && this.rotSpeed < 20) this.keyframer.request();
     }
     // Same on a path: standing on the next spot, aimed, a photo is due even without moving on.
     if (canShoot && gs && gs.mode === 'path' && gs.wantPhoto && !this.keyframer.forced) {
@@ -982,6 +1074,10 @@ export class CaptureSession {
     if (prev && rotFromPrev > 3 && (this.sixdof ? baseline != null && baseline < 0.04 : odoFromPrev < 0.02)) flags.push('rotonly');
 
     const trigger = forcedTrigger || (!prev ? 'first' : this.sixdof ? (baseline != null && baseline >= 0.08 ? 'trans' : 'rot') : odoFromPrev > 0.04 ? 'trans' : 'rot');
+    // A close-up's photo (close enough, aimed at the thing, from one of its views): recorded as one, and kept
+    // out of the pass's own progress.
+    const cu = this.closeup && snap.gen === this.frameGen && this.closeup.viewFor(pos, poseForward(snap.pose)) ? this.closeup : null;
+    const passId = cu ? 'closeup' : snap.pass;
     this.seq++;
     const [az, el] = dirToAzEl(poseForward(recPose));
     const meta = {
@@ -989,7 +1085,8 @@ export class CaptureSession {
       captureId: this.capture.id,
       seq: this.seq,
       segment: this.segment,
-      pass: snap.pass,
+      pass: passId,
+      ...(cu ? { closeup: cu.id } : {}),
       t: Math.round((snap.t - this.t0) * 1000) / 1000,
       createdAt: Date.now(),
       tracking: this.tracking,
@@ -1024,8 +1121,8 @@ export class CaptureSession {
     // Coverage.
     const vp = { pos: this.sixdof && snap.tracked ? pos : null, odo: snap.odo || 0 };
     this.sphere.addView(snap.pose, snap.intr, vp, this.frames.length);
-    let ps = this.passSpheres.get(snap.pass);
-    if (!ps) this.passSpheres.set(snap.pass, (ps = { sphere: new DirectionSphere(), sectors: new Set() }));
+    let ps = this.passSpheres.get(passId);
+    if (!ps) this.passSpheres.set(passId, (ps = { sphere: new DirectionSphere(), sectors: new Set() }));
     ps.sphere.addView(snap.pose, snap.intr, vp, this.frames.length);
     if (vp.pos) {
       const center = this._roomCenter();
@@ -1045,6 +1142,7 @@ export class CaptureSession {
       }
     }
     this.frames.push(meta);
+    if (cu) cu.onPhoto(snap.pose, meta.id);
     this.live.frames = this.frames.length;
     this._overlayKeyframesDirty = true;
 
@@ -1132,6 +1230,20 @@ export class CaptureSession {
     if (this.overlap && !this.overlap.done) {
       this.live.passProgress = this.passProgress();
       return;
+    }
+    // A close-up being taken: its guidance instead of the pass's, which carries on where it was afterwards.
+    this.live.closeup = null;
+    if (this.closeup) {
+      this.live.passProgress = this.passProgress();
+      if (!tracked6) return;
+      const cs = this.closeup.update({ pos, fwd, t });
+      if (cs.complete) this._endCloseUp(false);
+      else {
+        this.live.guide = cs;
+        this.live.closeup = { done: cs.done, total: cs.total };
+        if (!this.paused) this.target = { point: cs.aimPoint, title: cs.instruction.title, detail: cs.instruction.detail, kind: 'closeup' };
+        return;
+      }
     }
     const vs = this.voxels.stats();
     const g = this.guide;

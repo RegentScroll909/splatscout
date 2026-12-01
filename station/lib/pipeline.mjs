@@ -380,7 +380,8 @@ async function prepareSource(source, outDir, ctx, { log, usePoses = true, progre
       const names = new Set(
         readFileSync(join(sparseIn, 'images.txt'), 'utf8').split('\n').filter((l) => l && !l.startsWith('#')).map((l) => l.trim().split(/\s+/)).filter((p) => p.length >= 10).map((p) => p[9]),
       );
-      const frames = manifest.frames.filter((f) => f.pose && names.has(basename(f.file))).map((f) => ({ name: basename(f.file), pose: f.pose }));
+      const looks = closeupLooks(manifest);
+      const frames = manifest.frames.filter((f) => f.pose && names.has(basename(f.file))).map((f) => withLook({ name: basename(f.file), pose: f.pose }, looks));
       if (frames.length >= 10) arFrames = frames;
       // Club photos: one outing's AR poses, with other photos placed around them (see posedReconstruction's `hold`).
       if (usePoses && frames.length >= 20) posed = { modelDir: sparseIn, frames, hold: (manifest.capture && manifest.capture.engine) === 'club-photos' };
@@ -391,6 +392,21 @@ async function prepareSource(source, outDir, ctx, { log, usePoses = true, progre
   }
   return { photos, nImages, manifest, camera, rig, pano, posed, arFrames, lenses, segments };
 }
+
+/**
+ * Close-up photos (SplatScout 2.9, manifest `closeups`): photo name → the point it's a close-up of, in its part's
+ * AR coordinates. The camera solve pairs them with the photos that see that point (colmap.mjs posePairs).
+ * @returns {Map<string, number[]>} one array per close-up, shared by its photos
+ */
+export function closeupLooks(manifest) {
+  const looks = new Map();
+  for (const c of (manifest && manifest.closeups) || []) {
+    if (!Array.isArray(c.point) || c.point.length !== 3 || !c.point.every(Number.isFinite)) continue;
+    for (const f of c.photos || []) looks.set(basename(f), c.point);
+  }
+  return looks;
+}
+const withLook = (f, looks) => (looks.has(f.name) ? { ...f, look: looks.get(f.name) } : f);
 
 /**
  * A scan's parts from its manifest: its photos by AR coordinates (`space`; SplatScout 2.7 also lists `parts`),
@@ -416,11 +432,12 @@ export function scanParts(manifest, mainFrames) {
   let main = [...groups].find(([, fs]) => fs.some((f) => mainNames.has(basename(f.file))));
   if (!main) main = [...groups].sort((a, b) => b[1].filter((f) => f.tracked).length - a[1].filter((f) => f.tracked).length)[0];
   const ok = (b) => (b && b.poly && b.poly.length >= 3 ? b : null);
+  const looks = closeupLooks(manifest);
   const parts = [...groups].map(([space, fs], i) => ({
     part: (listed.get(space) && listed.get(space).part) || i + 1,
     space,
     names: fs.map((f) => basename(f.file)),
-    frames: fs.filter((f) => f.tracked && f.pose).map((f) => ({ name: basename(f.file), pose: f.pose })),
+    frames: fs.filter((f) => f.tracked && f.pose).map((f) => withLook({ name: basename(f.file), pose: f.pose }, looks)),
     main: space === main[0],
     bounds: ok(listed.get(space) && listed.get(space).bounds) || (space === main[0] ? ok(manifest.bounds) : null),
   }));

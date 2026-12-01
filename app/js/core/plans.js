@@ -62,6 +62,7 @@ export const TEMPLATES = [
           'Can\'t get there? Tap "Skip this spot" in this sheet, or mark it with the Skip tool so it no longer counts.',
           'Look straight up at the ceiling and straight down at the floor while moving slowly.',
           'For each doorway, walk through slowly in both directions so rooms can be joined later.',
+          'Signs or labels you want readable: aim the centre cross at each and tap Close-up.',
         ],
       },
     ],
@@ -102,6 +103,7 @@ export const TEMPLATES = [
         steps: [
           'Capture each end wall from a few steps away, moving side to side.',
           'Step into each doorway and out again so connected rooms can be linked.',
+          'Room numbers and signs you want readable: aim the centre cross at each and tap Close-up.',
         ],
       },
     ],
@@ -147,6 +149,7 @@ export const TEMPLATES = [
         short: 'Get within about 2 m of important features and orbit them.',
         steps: [
           'Far surfaces get few pixels. Walk up to stages, podiums, plaques and art, then orbit them.',
+          'Plaques and signs you want readable: aim the centre cross at each and tap Close-up.',
           'Keep following the red areas on the map.',
         ],
       },

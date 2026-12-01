@@ -16,7 +16,7 @@ import { drawTopDown, drawPanorama } from '../capture/minimap.js';
 import { spaceOf, boundsFor, partsOf } from '../core/spaces.js';
 import { Bounds } from '../core/bounds.js';
 
-export const APP_VERSION = '2.8.1';
+export const APP_VERSION = '2.9.0';
 
 export function slugify(s) {
   return (s || '').trim().replace(/[^\w\-]+/g, '_').replace(/_+/g, '_').replace(/^_|_$/g, '').slice(0, 40) || 'capture';
@@ -116,6 +116,10 @@ export async function exportFiles(capture, frames, { includePoses = true, select
         ...(link ? { phoneLink: { to: partNo.get(link.to), xf: link.xf } } : {}),
       };
     }) : undefined,
+    // Close-ups (core/closeup.js): signs and labels photographed from about 60 cm so they're readable. point is
+    // the thing, in its part's AR coordinates (like the poses); facing, the way it was seen from. SplatStation
+    // pairs these photos with the others that see the same spot (colmap.mjs posePairs).
+    closeups: closeupsOf(capture, frames, names, partNo),
     selection: selection || { total: frames.length, left: {} },
     score: { score: analysis.score, grade: analysis.grade, verdict: analysis.verdict, parts: analysis.parts.map(({ id, label, value, detail }) => ({ id, label, value: +value.toFixed(3), detail })), fixes: analysis.fixes },
     conventions: {
@@ -129,6 +133,7 @@ export async function exportFiles(capture, frames, { includePoses = true, select
       space: spaceOf(f, capture),
       part: partNo.get(spaceOf(f, capture)) ?? null,
       pass: f.pass,
+      closeup: f.closeup || undefined,
       t: f.t,
       tracked: f.tracked,
       pose: f.pose,
@@ -182,6 +187,24 @@ export async function exportFiles(capture, frames, { includePoses = true, select
   add('README.txt', readme(capture, frames.length, analysis, posedNote), 'text/plain');
   onProgress(1, 'Metadata ready');
   return { base, files };
+}
+
+/**
+ * The capture's close-ups for the manifest, with their photos as file names (only the photos being exported:
+ * one left out as blurry drops from its close-up, and a close-up left with none is left out). Undefined without any.
+ */
+export function closeupsOf(capture, frames, names, partNo = new Map()) {
+  const nameOf = new Map(frames.map((f, i) => [f.id, `images/${names[i]}`]));
+  const out = (capture.closeups || []).map((c) => ({
+    id: c.id,
+    part: c.space != null ? partNo.get(c.space) ?? null : null,
+    space: c.space ?? null,
+    point: c.point,
+    facing: c.facing,
+    views: c.views,
+    photos: (c.photos || []).map((id) => nameOf.get(id)).filter(Boolean),
+  })).filter((c) => c.photos.length);
+  return out.length ? out : undefined;
 }
 
 async function coveragePng(analysis, frames, capture) {

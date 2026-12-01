@@ -122,12 +122,20 @@ mode automatically.
    to stop. Each pass moves on to the next by itself.
 4. **Fill the gaps**: the last pass puts a ring on the floor where to stand and a ring on the surface to aim at.
    The capture is complete at about **Area 85%**. Use **Skip** (left) for windows, mirrors or unreachable corners.
-5. If tracking is lost and the view doesn't line up again, tap **Keep scanning (new part)**, step back to where
+5. **Close-ups** for signs, room numbers and plaques you want readable in the splat. Do it in any pass: aim the
+   centre cross at the sign and tap **Close-up** (left). Three markers appear about 60 cm in front of it: straight on
+   and 28° to either side. Walk to each; when the arrow says **Closer**, bring the phone in; then aim and hold.
+   Each photo is taken by itself, and the pass carries on where it was. Tap Close-up again to stop: the photos
+   it took are kept. Why it's needed: from 2–4 m a pixel of the AR camera covers 2–3 mm of wall, so small print
+   isn't legible even in the photos (see "How the splats are drawn"). Why three views: a sign seen from one spot
+   trains a flat decal that floats when seen from anywhere else. Which things matter is your call: the app can't
+   tell a room number from a brick wall, so it doesn't guess (`app/js/core/closeup.js`).
+6. If tracking is lost and the view doesn't line up again, tap **Keep scanning (new part)**, step back to where
    it was lost and photograph what you scanned just before (the panel shows those photos and counts to 8), then
    carry on. SplatStation joins the parts. To continue another time: **Capture more → Continue in AR** (a new
    part too: start near one of the photos shown).
-6. **Done** grades the capture on the spot: *Keep capturing* or *Finish & review*.
-7. In Review: check the fixes, then **Export**, choose what to include, and **Save ZIP**. Or **Upload** it to
+7. **Done** grades the capture on the spot: *Keep capturing* or *Finish & review*.
+8. In Review: check the fixes, then **Export**, choose what to include, and **Save ZIP**. Or **Upload** it to
    the club database (below).
 
 The in-app **Capture guide** is the full field manual: golden rules, technique for each type of space,
@@ -446,8 +454,11 @@ draws from a `.ply`. The pages set Spark up for Brush's splats:
 A self-check keeps the three pages on the same versions and settings.
 
 No renderer can add detail the photos never had. The phone's AR camera frames are 1920 × 860, so from 2–4 m a pixel
-covers 2–3 mm of wall, and small print isn't legible even in the photos. For a sign that matters, take a few photos
-from about half a metre.
+covers 2–3 mm of wall, and small print isn't legible even in the photos. For a sign that matters, use **Close-up** in
+SplatScout (see "Capture"): photos from about 60 cm, from three sides. Their export lists them (`closeups` in
+`splatscout.json`, and `closeup` on each of their photos). SplatStation matches each close-up photo with the photos
+that saw the same spot from farther away (up to 15, nearest first), as well as with its own neighbours, so the sharp
+detail lines up with the rest of the scan instead of floating beside it (`posePairs` in `station/lib/colmap.mjs`).
 
 **The scan archive (`C:\splats`): every capture, kept to back up.** Every ZIP or video SplatStation receives,
 however it came (USB, drag and drop, Wi-Fi, the inbox, a club import), is also kept in `C:\splats\<Building>\`
@@ -744,6 +755,14 @@ Tested on this PC:
     walk mode.
 
   Not yet tried: a phone, the real SplatStation, or the live site.
+- **Close-ups (2.9)** in the Practice room with its autopilot, using the 3-D view in a preview window at about
+  1.5 frames a second. A checkered poster 1.3 m away was marked. The guide sent the phone to its three views
+  ("walk to the marker", "Closer", "Hold steady"), and the capture kept one close-up with all 3 views done and
+  6 photos taken 0.54–0.63 m from it, each recorded as pass `closeup`. The export listed them as
+  `images/0028.jpg`… under `closeups`. Tapping Close-up again stopped one part way, and a spot of blank wall
+  marked by mistake got no photo: blank frames are refused, as everywhere. The planner, the counting and the
+  station's pairing have self-checks. Not yet tried: a real sign on the Pixel, and a real splat trained from
+  close-ups.
 - **Hallway re-alignment (2.2)** in the new Practice hallway (18 m, door recesses both sides, posters and
   numbered doors, planked floor and tiled ceiling) and the Practice room, with photo-taking paused so a bad
   result couldn't spoil the next. Continuing a scan in a new, turned and shifted session locked in 2–4 s

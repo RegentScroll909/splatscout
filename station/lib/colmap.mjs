@@ -126,9 +126,12 @@ export async function largestModel(colmap, dir) {
 
 /**
  * Pairs to match, chosen from AR poses: temporal neighbours plus spatial neighbours that look in
- * a similar direction (catches loop closures between laps). Returns "a.jpg b.jpg" lines.
+ * a similar direction (catches loop closures between laps). A close-up (a frame with `look`, the point it's a
+ * close-up of: SplatScout 2.9) is also paired with the photos that saw that point from farther away, nearest
+ * first: its spatial neighbours are mostly its own close-up's photos, and matched only to those, the sharp detail
+ * could settle a little off the rest of the scan and ghost. Returns "a.jpg b.jpg" lines.
  */
-export function posePairs(frames, { temporal = 10, spatial = 25, maxAngleDeg = 70 } = {}) {
+export function posePairs(frames, { temporal = 10, spatial = 25, maxAngleDeg = 70, looks = 15 } = {}) {
   const n = frames.length;
   const pos = frames.map((f) => [f.pose[12], f.pose[13], f.pose[14]]);
   const fwd = frames.map((f) => [-f.pose[8], -f.pose[9], -f.pose[10]]);
@@ -151,6 +154,22 @@ export function posePairs(frames, { temporal = 10, spatial = 25, maxAngleDeg = 7
     }
     cands.sort((a, b) => a[0] - b[0]);
     for (const [, j] of cands.slice(0, spatial)) add(i, j);
+  }
+  const cosSees = Math.cos((25 * Math.PI) / 180);
+  for (let i = 0; i < n; i++) {
+    const L = frames[i].look;
+    if (!L) continue;
+    const seen = [];
+    for (let j = 0; j < n; j++) {
+      if (j === i || frames[j].look === L) continue; // its own close-up's photos pair up in time
+      const v = [L[0] - pos[j][0], L[1] - pos[j][1], L[2] - pos[j][2]], d = Math.hypot(v[0], v[1], v[2]);
+      if (d < 0.3 || d > 6) continue;
+      // Within 25° of where that photo was aimed: the point is in it.
+      if ((v[0] * fwd[j][0] + v[1] * fwd[j][1] + v[2] * fwd[j][2]) / d < cosSees) continue;
+      seen.push([d, j]);
+    }
+    seen.sort((a, b) => a[0] - b[0]);
+    for (const [, j] of seen.slice(0, looks)) add(i, j);
   }
   return [...set].map((k) => `${frames[Math.floor(k / 100000)].name} ${frames[k % 100000].name}`);
 }

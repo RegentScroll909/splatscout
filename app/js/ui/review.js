@@ -470,6 +470,7 @@ function isBlurry(f) {
 }
 
 function passLabel(template, id) {
+  if (id === 'closeup') return 'Close-ups (signs and labels)'; // core/closeup.js: not one of the plan's passes
   const p = template.passes.find((x) => x.id === id);
   return p ? p.name : id || 'Other';
 }
