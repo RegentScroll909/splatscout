@@ -57,12 +57,34 @@
     const $ = (id) => document.getElementById(id);
     const q = new URLSearchParams(location.search);
     const name = q.get('s') || '';
-    const fail = (text) => {
+    const fail = (text, notFound = true) => {
       $('msg').textContent = text;
       $('msg').classList.add('err');
-      $('title').textContent = 'Splat not found';
+      if (notFound) $('title').textContent = 'Splat not found';
     };
     const mb = (b) => `${(b / 1048576).toFixed(b < 10 * 1048576 ? 1 : 0)} MB`;
+
+    // The whole splat file, unpacked, with progress. GitHub Pages sends it gzipped with the *compressed* size as its
+    // length; the renderer sizes its buffer from that length and ran out of room part way ("Could not load file"),
+    // so the page downloads it and hands the renderer the bytes from memory, whose length is exact.
+    async function download(path, onBytes) {
+      const r = await fetch(path);
+      if (!r.ok) throw new Error(`the site answered ${r.status}`);
+      const parts = [];
+      if (r.body && r.body.getReader) {
+        const reader = r.body.getReader();
+        let got = 0;
+        for (;;) {
+          const { done, value } = await reader.read();
+          if (done) break;
+          parts.push(value);
+          onBytes((got += value.byteLength));
+        }
+      } else parts.push(await r.arrayBuffer());
+      const blob = new Blob(parts, { type: 'application/octet-stream' });
+      if (!blob.size || blob.size % 32) throw new Error('the download was cut short'); // 32 bytes a splat
+      return blob;
+    }
 
     async function main() {
       if (!/^[a-z0-9-]+$/.test(name)) return fail('This link doesn\'t name a splat. See all of them under "All splats".');
@@ -97,6 +119,17 @@
 
       const v = meta.view || { position: [0, 0, 3], lookAt: [0, 0, 0], up: [0, -1, 0] };
       $('msg').textContent = `Loading ${mb(pick.bytes)}…`;
+      let data;
+      try {
+        // ?v= the time it was published: an updated splat is fetched afresh, an unchanged one comes from the cache.
+        data = await download(base + pick.file + (meta.published ? `?v=${encodeURIComponent(meta.published)}` : ''), (got) => {
+          $('msg').textContent = `Loading ${mb(pick.bytes)}… ${Math.min(99, Math.floor((got / pick.bytes) * 100))}%`;
+        });
+      } catch (e) {
+        return fail(`The splat couldn't be downloaded (${e && e.message ? e.message : e}). Check the connection and reload the page.`, false);
+      }
+      $('msg').textContent = 'Getting the splat ready…';
+      const url = URL.createObjectURL(data);
       const viewer = new GaussianSplats3D.Viewer({
         cameraUp: v.up || [0, -1, 0],
         initialCameraPosition: v.position,
@@ -106,11 +139,14 @@
         useBuiltInControls: true,
       });
       try {
-        // Downloaded whole, then shown (with the renderer's own progress bar): streaming it in as it arrives needs
-        // the server to say the file's length up front, which not every server does.
-        await viewer.addSplatScene(base + pick.file, { format: GaussianSplats3D.SceneFormat.Splat, splatAlphaRemovalThreshold: 5, showLoadingUI: true, progressiveLoad: false });
+        // The renderer's promise drops the second argument of then(), so `await` alone never sees it fail: catch() does.
+        await new Promise((resolve, reject) => {
+          viewer.addSplatScene(url, { format: GaussianSplats3D.SceneFormat.Splat, splatAlphaRemovalThreshold: 5, showLoadingUI: false, progressiveLoad: false }).catch(reject).then(resolve);
+        });
       } catch (e) {
-        return fail('The splat couldn\'t be loaded: ' + (e && e.message ? e.message : e));
+        return fail('The splat couldn\'t be shown: ' + (e && e.message ? e.message : e), false);
+      } finally {
+        URL.revokeObjectURL(url);
       }
       viewer.start();
       $('msg').textContent = '';

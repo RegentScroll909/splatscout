@@ -572,7 +572,9 @@ async function ensureSplats() {
       status(`Loading splats: ${w.c.room}${todo.length > 1 ? ` (${i + 1} of ${todo.length})` : ''}… the first time, SplatStation makes a lighter copy of each.`);
       try {
         const o = opts(w);
-        await GS.viewer.addSplatScene(o.path, o);
+        // catch(): the library's promise drops then()'s second argument, so `await` alone never sees a failed load
+        // (and the rest would wait behind it for good).
+        await new Promise((resolve, reject) => GS.viewer.addSplatScene(o.path, o).catch(reject).then(resolve));
         GS.keys.push(w.c.key);
       } catch (e) {
         GS.failed.add(w.c.key);

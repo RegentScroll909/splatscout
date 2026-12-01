@@ -187,7 +187,8 @@
       orbit.update();
       hookPointer(viewer.renderer.domElement);
       try {
-        await viewer.addSplatScene(shown, { splatAlphaRemovalThreshold: 5, showLoadingUI: true, progressiveLoad: true, format: GaussianSplats3D.SceneFormat.Ply });
+        // catch(): the library's promise drops then()'s second argument, so `await` alone never sees a failed load.
+        await new Promise((resolve, reject) => viewer.addSplatScene(shown, { splatAlphaRemovalThreshold: 5, showLoadingUI: true, progressiveLoad: true, format: GaussianSplats3D.SceneFormat.Ply }).catch(reject).then(resolve));
         viewer.start();
         $('msg').textContent = '';
       } catch (e) {

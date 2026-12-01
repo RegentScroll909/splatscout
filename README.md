@@ -464,7 +464,11 @@ has other commits not on GitHub, or GitHub has commits this PC doesn't, or the f
 `C:\Program Files\Git` when the PATH SplatStation was started with has none: on the club PC, programs started from
 the desktop get a PATH without Git's folder, and the first try said "git isn't installed". Shared copies have no view-dependent colour (the `.splat` format keeps one colour per
 splat), so shiny surfaces look a little flatter than in SplatStation's viewer. The viewer page (`app/view.html`) uses
-the same renderer as SplatStation's, from jsDelivr; the app's offline cache leaves the splats out.
+the same renderer as SplatStation's, from jsDelivr; the app's offline cache leaves the splats out. The page downloads
+the splat itself (with a percentage) and hands the renderer the bytes from memory: GitHub Pages sends `.splat` files
+gzipped, with the compressed size as their length, and the renderer, which sizes its buffer from that length, failed
+on the first shared splat ("Could not load file"). The renderer's promises ignore a second argument to `then()`, so
+`await` never sees a failed load; the pages use `catch()` instead, and say what went wrong rather than "Loading…".
 
 **Measure quality (optional).** Everything else said about a splat's quality is a guess from its photos and its
 camera solve. For a real number, tick *Measure quality (hold back every 12th photo)* under Defaults, or *Measure
