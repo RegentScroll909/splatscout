@@ -392,6 +392,16 @@ itself instead, tick *Process new captures by themselves* under Defaults.
 On the RTX 5080, the practice room (309 photos) took **2 min 19 s end to end on Quick**: about 80 s for the camera
 solve and 58 s of training. Training time grows roughly with the step count; the dashboard shows a live estimate.
 
+Every preset trains with Brush's opacity regularisation at 10 times its default (`--opac-loss-weight 1e-8`,
+`OPACITY_LOSS` in `station/lib/trainer.mjs`). This makes leaner splats of the same quality. It was measured on two
+club scans in December 2026:
+- **H Wing *Elevator entrance*:** 25.9 dB against 26.0 on its 82 held-back photos (the same, within noise), with
+  1.08 million splats instead of 1.45 million, training in 538 s instead of 676 s.
+- **Schwada *Snall*:** 2.18 million splats down to 1.52 million, a little closer to its photos.
+
+Smaller splats load faster, and more of them fit on the club site. The setting doesn't clear the haze on plain
+ceilings, though: a real low lap during the scan is what helps there.
+
 **Processing again, and jobs that stop part way.** What a night of processing one 1,026-photo scan five times
 taught SplatStation:
 

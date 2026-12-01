@@ -1441,6 +1441,7 @@ say('Done training! Took FormattedDuration(1s).');
   const sent = JSON.parse(readFileSync(join(dir, 'on', 'args.json'), 'utf8'));
   const flag = (k) => sent.args[sent.args.indexOf(k) + 1];
   assert.deepEqual([flag('--eval-split-every'), flag('--eval-every')], ['12', '3000'], 'every 12th photo held back, one eval at the last step');
+  assert.equal(flag('--opac-loss-weight'), '1e-8', 'opacity regularisation at 10x Brush\'s default (same quality, ~25% fewer splats)');
   assert.match(sent.log, /brush_cli=info/);
   assert.match(readFileSync(join(dir, 'on.log'), 'utf8'), /Eval iter 3000: PSNR 24\.123456/, 'the score is in the job log too');
   const off = await train(0, 'off');
@@ -1448,7 +1449,7 @@ say('Done training! Took FormattedDuration(1s).');
   const sentOff = JSON.parse(readFileSync(join(dir, 'off', 'args.json'), 'utf8'));
   assert.ok(!sentOff.args.includes('--eval-split-every') && sentOff.args[sentOff.args.indexOf('--eval-every') + 1] === '3001', 'off: every photo trains, no eval');
   passed++;
-  console.log('  ok measured quality: trainBrush holds back every 12th photo, asks Brush to log, and returns its score');
+  console.log('  ok measured quality: trainBrush holds back every 12th photo, asks Brush to log, and returns its score; opacity regularisation 1e-8');
 })();
 
 // ---------------------------------------------------------------- jobs that finish (station)

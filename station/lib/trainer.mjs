@@ -13,6 +13,15 @@ const BRUSH_LOG = 'error,brush_cli=info';
 // A run that has gone quiet: said after this long without a sign of life from Brush, ended after GIVE_UP.
 // Both stretch for a slow GPU: they're never under 10 and 30 times the usual gap between Brush's lines.
 const STALL_AFTER = 180, STALL_GIVE_UP = 900; // s
+/**
+ * Brush's opacity regularisation (--opac-loss-weight: a push down on every visible splat's opacity, summed over
+ * the splats, fading out by 90% of training). Its default of 1e-9 does next to nothing; ten times that, measured
+ * on two club scans in Dec 2026, made the same splat with 25–30% fewer splats, trained in 20% less time:
+ * H Wing "Elevator entrance" scored 25.9 dB on its 82 held-back photos (26.0 before), 1.08 M splats against
+ * 1.45 M; Schwada "Snall" 2.18 M → 1.52 M, a little closer to its photos. Smaller files go further on the club
+ * site and in the building view. It doesn't clear the haze on plain ceilings (that's the capture's low lap).
+ */
+export const OPACITY_LOSS = 1e-8;
 
 /**
  * The quality score Brush (0.3) logs when it evaluates on held-back photos:
@@ -164,6 +173,7 @@ export async function trainBrush(p) {
     '--export-name', 'splat_{iter}.ply',
     // One evaluation, on the held-back photos at the last step; or none (an eval step past the end).
     ...(holdOut ? ['--eval-split-every', String(holdOut), '--eval-every', String(steps)] : ['--eval-every', String(steps + 1)]),
+    '--opac-loss-weight', String(preset.opacityLoss ?? OPACITY_LOSS),
   ];
   if (refineEvery) args.push('--refine-every', String(refineEvery));
 
