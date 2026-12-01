@@ -54,9 +54,9 @@
   <script type="importmap">
     {
       "imports": {
-        "three": "https://cdn.jsdelivr.net/npm/three@0.169.0/build/three.module.js",
-        "three/addons/": "https://cdn.jsdelivr.net/npm/three@0.169.0/examples/jsm/",
-        "@mkkellogg/gaussian-splats-3d": "https://cdn.jsdelivr.net/npm/@mkkellogg/gaussian-splats-3d@0.4.7/build/gaussian-splats-3d.module.js"
+        "three": "https://cdn.jsdelivr.net/npm/three@0.180.0/build/three.module.js",
+        "three/addons/": "https://cdn.jsdelivr.net/npm/three@0.180.0/examples/jsm/",
+        "@sparkjsdev/spark": "https://cdn.jsdelivr.net/npm/@sparkjsdev/spark@2.4.0/dist/spark.module.min.js"
       }
     }
   </script>
@@ -80,7 +80,7 @@
   <script type="module">
     import * as THREE from 'three';
     import { OrbitControls } from 'three/addons/controls/OrbitControls.js';
-    import * as GaussianSplats3D from '@mkkellogg/gaussian-splats-3d';
+    import { SparkRenderer, SplatMesh, SplatFileType } from '@sparkjsdev/spark';
     import { decodeMap, Walker, toScene, toWalk, FLOOR, BLOCK } from './js/walk.js';
 
     const $ = (id) => document.getElementById(id);
@@ -95,9 +95,10 @@
     // A button's label; the parts in [brackets] are left out on a phone's narrow screen (.long).
     const label = (el, ...parts) => el.replaceChildren(...parts.map((p) => (Array.isArray(p) ? Object.assign(document.createElement('span'), { className: 'long', textContent: p[0] }) : p)));
 
-    // The whole splat file, unpacked, with progress. GitHub Pages sends it gzipped with the *compressed* size as its
-    // length; the renderer sizes its buffer from that length and ran out of room part way ("Could not load file"),
-    // so the page downloads it and hands the renderer the bytes from memory, whose length is exact.
+    // The whole splat file, unpacked, with progress, for the renderer to read from memory. GitHub Pages sends it
+    // gzipped with the *compressed* size as its length, so the page counts what arrives itself, against the size
+    // splat.json gives, and checks it came whole. (The renderer before Spark sized its buffer from that length and
+    // failed: "Could not load file".)
     async function download(path, onBytes) {
       const r = await fetch(path);
       if (!r.ok) throw new Error(`the site answered ${r.status}`);
@@ -112,9 +113,9 @@
           onBytes((got += value.byteLength));
         }
       } else parts.push(await r.arrayBuffer());
-      const blob = new Blob(parts, { type: 'application/octet-stream' });
-      if (!blob.size || blob.size % 32) throw new Error('the download was cut short'); // 32 bytes a splat
-      return blob;
+      const bytes = new Uint8Array(await new Blob(parts).arrayBuffer());
+      if (!bytes.length || bytes.length % 32) throw new Error('the download was cut short'); // 32 bytes a splat
+      return bytes;
     }
 
     const touchFirst = matchMedia('(pointer: coarse)').matches;
@@ -129,8 +130,26 @@
     const WALK_SPEED = 1.4, RUN_SPEED = 3, LOOK = 0.0025, TOUCH_LOOK = 0.005;
     const JUMP_SPEED = 3.1, GRAVITY = 9.8; // m/s, m/s²: about half a metre up
 
-    let viewer = null, orbit = null, baseFov = 50, up = [0, -1, 0], start = null;
+    let orbit = null, mesh = null, up = [0, -1, 0], start = null;
     let walkMap = null; // the decoded walk map, on its way (a promise) once the splat is shown
+    const BASE_FOV = 50;
+
+    // Spark draws the splat, set up for Brush's splats as in SplatStation's viewer (station/web/viewer.html says why
+    // and how). The camera is this page's: looking around and walking are its own.
+    const renderer = new THREE.WebGLRenderer({ antialias: false });
+    renderer.setPixelRatio(Math.min(2, devicePixelRatio || 1));
+    renderer.setClearColor(0x111315);
+    renderer.setSize(innerWidth, innerHeight);
+    Object.assign(renderer.domElement.style, { position: 'fixed', inset: '0', display: 'block' });
+    document.body.prepend(renderer.domElement); // under the bar and messages
+    const scene = new THREE.Scene();
+    const camera = new THREE.PerspectiveCamera(BASE_FOV, innerWidth / innerHeight, 0.03, 2000);
+    scene.add(new SparkRenderer({ renderer, preBlurAmount: 0.3, blurAmount: 0, maxStdDev: 3, maxPixelRadius: 2048, enableLod: false }));
+    addEventListener('resize', () => {
+      renderer.setSize(innerWidth, innerHeight);
+      camera.aspect = innerWidth / innerHeight;
+      camera.updateProjectionMatrix();
+    });
 
     // ------------------------------------------------------------------ toast
     let toastTimer = 0;
@@ -191,32 +210,23 @@
         return fail(`The splat couldn't be downloaded (${e && e.message ? e.message : e}). Check the connection and reload the page.`, false);
       }
       $('msg').textContent = 'Getting the splat ready…';
-      const url = URL.createObjectURL(data);
-      viewer = new GaussianSplats3D.Viewer({
-        cameraUp: up,
-        initialCameraPosition: v.position,
-        initialCameraLookAt: v.lookAt,
-        sharedMemoryForWorkers: false, // GitHub Pages can't send the headers that would allow shared memory
-        antialiased: true,
-        useBuiltInControls: false, // looking around and walking are this page's (walking needs the camera to itself)
-      });
-      baseFov = viewer.camera.fov;
-      orbit = new OrbitControls(viewer.camera, viewer.renderer.domElement);
+      camera.up.fromArray(up).normalize();
+      camera.position.fromArray(v.position);
+      camera.lookAt(v.lookAt[0], v.lookAt[1], v.lookAt[2]);
+      orbit = new OrbitControls(camera, renderer.domElement);
       Object.assign(orbit, { rotateSpeed: 0.5, maxPolarAngle: Math.PI * 0.75, minPolarAngle: 0.1, enableDamping: true, dampingFactor: 0.05 });
       orbit.target.fromArray(v.lookAt);
       orbit.update();
-      hookPointer(viewer.renderer.domElement);
+      // extSplats: full-precision positions (half floats are millimetres off a few metres from the origin).
+      const next = new SplatMesh({ fileBytes: data, fileType: SplatFileType.SPLAT, extSplats: true });
       try {
-        // The renderer's promise drops the second argument of then(), so `await` alone never sees it fail: catch() does.
-        await new Promise((resolve, reject) => {
-          viewer.addSplatScene(url, { format: GaussianSplats3D.SceneFormat.Splat, splatAlphaRemovalThreshold: 5, showLoadingUI: false, progressiveLoad: false }).catch(reject).then(resolve);
-        });
+        await next.initialized;
       } catch (e) {
+        next.dispose();
         return fail('The splat couldn\'t be shown: ' + (e && e.message ? e.message : e), false);
-      } finally {
-        URL.revokeObjectURL(url);
       }
-      viewer.start();
+      mesh = next;
+      scene.add(mesh);
       $('msg').textContent = '';
       $('home').hidden = false;
       // The walk map (a few kB, made by SplatStation with the splat): Walk shows once it's here.
@@ -240,7 +250,7 @@
     };
 
     async function enterWalk() {
-      if (walk.on || !viewer || !walkMap) return;
+      if (walk.on || !mesh || !walkMap) return;
       let m;
       try {
         m = await walkMap;
@@ -252,7 +262,7 @@
         walk.walker = new Walker(m);
         drawMiniBase();
       }
-      const cam = viewer.camera, w = walk.walker;
+      const cam = camera, w = walk.walker;
       // Start where the camera is if that's over the floor, else where the first photo was taken.
       const here = toWalk(m, cam.position.toArray());
       const dir = new THREE.Vector3();
@@ -289,8 +299,8 @@
       keys.clear();
       endStick();
       if (document.pointerLockElement) document.exitPointerLock();
-      const cam = viewer.camera;
-      cam.fov = baseFov;
+      const cam = camera;
+      cam.fov = BASE_FOV;
       cam.updateProjectionMatrix();
       cam.up.fromArray(up).normalize();
       const dir = new THREE.Vector3();
@@ -365,7 +375,7 @@
           if (walk.y <= ground) Object.assign(walk, { y: ground, vy: 0, air: false });
         } else walk.y += (ground - walk.y) * Math.min(1, dt * 6);
       }
-      const cam = viewer.camera, cp = Math.cos(walk.pitch);
+      const cam = camera, cp = Math.cos(walk.pitch);
       const eye = toScene(m, [w.x, walk.y, w.z]);
       const at = toScene(m, [w.x + sy * cp, walk.y + Math.sin(walk.pitch), w.z + cy * cp]);
       cam.position.fromArray(eye);
@@ -518,14 +528,15 @@
     addEventListener('resize', () => walk.map && (drawMiniBase(), drawMini()));
 
     // ------------------------------------------------------------------ loop & buttons
+    hookPointer(renderer.domElement);
     let last = performance.now();
     function frame(now) {
       requestAnimationFrame(frame);
       const dt = Math.min(0.2, Math.max(0, (now - last) / 1000)); // the walker sub-steps, so slow frames stay solid
       last = now;
-      if (!viewer || !orbit) return;
       if (walk.on) stepWalk(dt);
-      else orbit.update();
+      else if (orbit) orbit.update();
+      renderer.render(scene, camera);
     }
     requestAnimationFrame(frame);
 
@@ -539,7 +550,7 @@
         walk.pitch = 0;
         return;
       }
-      viewer.camera.position.fromArray(start.position);
+      camera.position.fromArray(start.position);
       orbit.target.fromArray(start.lookAt);
       orbit.update();
     };

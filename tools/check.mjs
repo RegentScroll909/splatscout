@@ -1035,6 +1035,22 @@ test('walk map: an upside-down splat at an unknown scale comes out the same', ()
   near(back, [1, 2, 3], 1e-5, 'walk frame round trip');
 });
 
+test('splat pages draw with Spark, set up for Brush\'s splats (gaussian-splats-3d drew them smeared)', () => {
+  const src = (f) => readFileSync(new URL(f, import.meta.url), 'utf8');
+  const pages = {
+    'station/web/viewer.html': src('../station/web/viewer.html'),
+    'station/web/building.html + building.js': src('../station/web/building.html') + src('../station/web/building.js'),
+    'app/view.html': src('../app/view.html'),
+  };
+  for (const [name, page] of Object.entries(pages)) {
+    assert.ok(!/@mkkellogg\/gaussian-splats-3d|GaussianSplats3D\./.test(page), `${name} loads gaussian-splats-3d again`);
+    assert.ok(page.includes('/@sparkjsdev/spark@2.4.0/') && page.includes('/three@0.180.0/build/'), `${name}: Spark 2.4.0 on three 0.180.0, like the others`);
+    assert.match(page, /new SparkRenderer\(\{[^}]*preBlurAmount: 0\.3, blurAmount: 0, maxStdDev: 3, maxPixelRadius: 2048, enableLod: false \}\)/,
+      `${name}: Brush's blur (classic 3DGS), every splat`);
+    assert.ok(page.includes('new SplatMesh(') && page.includes('extSplats: true'), `${name}: full-precision positions`);
+  }
+});
+
 test('station reads camera centres from COLMAP text and binary models alike', () => {
   const cams = walkCams().slice(0, 3);
   // Camera looking along +x: rows of world→camera rotation are camera x, y, z axes in world terms.

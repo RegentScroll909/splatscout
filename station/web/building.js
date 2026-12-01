@@ -10,7 +10,7 @@
 
 import * as THREE from 'three';
 import { OrbitControls } from 'three/addons/controls/OrbitControls.js';
-import * as GaussianSplats3D from '@mkkellogg/gaussian-splats-3d';
+import { SparkRenderer, SplatMesh, SplatFileType } from '@sparkjsdev/spark';
 import * as P from './place.js';
 import * as PL from './plan.js';
 import { decide } from './review.js';
@@ -143,7 +143,7 @@ $('#rgb').onchange = (e) => {
   show();
 };
 $('#showSplats').onchange = () => {
-  if (GS.viewer) GS.viewer.visible = $('#showSplats').checked;
+  if (GS.group) GS.group.visible = $('#showSplats').checked;
   ensureSplats();
   show();
 };
@@ -441,9 +441,8 @@ function place3d() {
       x.g.rotation.set(0, t.theta, 0);
       x.g.scale.setScalar(t.s);
     }
-    const i = GS.keys.indexOf(c.key);
-    if (i >= 0 && GS.viewer && i < GS.viewer.getSceneCount()) {
-      const sc = GS.viewer.getSplatScene(i);
+    const sc = GS.meshes.get(c.key);
+    if (sc) {
       sc.position.set(...t.position);
       sc.quaternion.setFromAxisAngle(new THREE.Vector3(0, 1, 0), t.theta);
       sc.scale.setScalar(t.s);
@@ -530,11 +529,11 @@ function fly3d(c) {
 
 // ------------------------------------------------------------------ splats in place
 // Lighter copies of the real splats (/api/campus/building/splat): the one under review (or picked) in more detail,
-// then the placed captures nearest it. They move with their placement like the points do. The renderer is the
-// dashboard viewer's (GaussianSplats3D), dropped into this scene. Its sorting runs between frames, so the view
-// redraws continuously while splats are shown.
-const GS = { viewer: null, keys: [], loading: false, limit: 6, failed: new Set() };
-const splatsOn = () => !!(GS.viewer && GS.viewer.visible && GS.keys.length);
+// then the placed captures nearest it. They move with their placement like the points do. They're drawn by Spark,
+// as in the splat viewer (viewer.html says why and how it's set up), one SplatMesh each in a group in this scene.
+// Its sorting runs between frames, so the view redraws continuously while splats are shown.
+const GS = { group: null, meshes: new Map(), keys: [], loading: false, limit: 6, failed: new Set() };
+const splatsOn = () => !!(GS.group && GS.group.visible && GS.keys.length);
 
 /** The splats to show, in order: the reviewed (or focused) capture, then placed ones nearest it. */
 function splatList() {
@@ -557,26 +556,29 @@ async function ensureSplats() {
   if (!T.ok || !$('#showSplats').checked || GS.loading || !S.data) return;
   const todo = splatList().filter((w) => !GS.keys.includes(w.c.key) && !GS.failed.has(w.c.key));
   if (!todo.length) return;
-  if (!GS.viewer) {
-    GS.viewer = new GaussianSplats3D.DropInViewer({ sharedMemoryForWorkers: false, dynamicScene: true, sphericalHarmonicsDegree: 0, logLevel: GaussianSplats3D.LogLevel.None });
-    T.scene.add(GS.viewer);
+  if (!GS.group) {
+    T.scene.add(new SparkRenderer({ renderer: T.renderer, preBlurAmount: 0.3, blurAmount: 0, maxStdDev: 3, maxPixelRadius: 2048, enableLod: false }));
+    GS.group = new THREE.Group();
+    GS.group.visible = $('#showSplats').checked;
+    T.scene.add(GS.group);
   }
   GS.loading = true;
-  const opts = (w) => {
-    const t = transformOf(w.c), q = new THREE.Quaternion().setFromAxisAngle(new THREE.Vector3(0, 1, 0), t.theta);
-    return { path: `/api/campus/building/splat?key=${encodeURIComponent(w.c.key)}&detail=${w.detail}`, format: GaussianSplats3D.SceneFormat.Splat, splatAlphaRemovalThreshold: 5, showLoadingUI: false, progressiveLoad: false, position: t.position, rotation: q.toArray(), scale: [t.s, t.s, t.s] };
-  };
   try {
     // One at a time, nearest first: the one under review shows while its neighbours are still on their way.
     for (const [i, w] of todo.entries()) {
       status(`Loading splats: ${w.c.room}${todo.length > 1 ? ` (${i + 1} of ${todo.length})` : ''}… the first time, SplatStation makes a lighter copy of each.`);
+      const mesh = new SplatMesh({
+        url: `/api/campus/building/splat?key=${encodeURIComponent(w.c.key)}&detail=${w.detail}`,
+        fileType: SplatFileType.SPLAT, // the address has no file extension to tell it by
+        extSplats: true,
+      });
       try {
-        const o = opts(w);
-        // catch(): the library's promise drops then()'s second argument, so `await` alone never sees a failed load
-        // (and the rest would wait behind it for good).
-        await new Promise((resolve, reject) => GS.viewer.addSplatScene(o.path, o).catch(reject).then(resolve));
+        await mesh.initialized;
+        GS.group.add(mesh);
+        GS.meshes.set(w.c.key, mesh);
         GS.keys.push(w.c.key);
       } catch (e) {
+        mesh.dispose();
         GS.failed.add(w.c.key);
         status(`Couldn’t show ${w.c.room} as a splat: ${e.message || e}`, 6000);
       }

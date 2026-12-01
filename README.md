@@ -431,6 +431,24 @@ format, works in SuperSplat, Postshot, Unity/Unreal plugins and the web viewers)
 quality, training stats, capture grade, measured quality) and `thumb.jpg`. Click **View** for the built-in viewer,
 or **Edit in SuperSplat** to crop and clean floaters.
 
+**How the splats are drawn.** SplatStation's viewer, the building view and the club site's view page draw splats
+with [Spark](https://sparkjs.dev) 2.4, World Labs' splat renderer for three.js, loaded from jsDelivr. Until November
+2026 they used gaussian-splats-3d 0.4.7, which drew Brush's splats smeared, doubled and hazy: signs that are sharp in
+the photos came out unreadable. Seen from exactly where one of its photos was taken, the H Wing *Elevator entrance*
+splat was about 13 dB off that photo with it (PSNR, as in *Measure quality* below); Spark draws the same file at
+20–21 dB, in line with the 26 dB Brush measured for it. About 2 dB of that is the view-dependent colour, which Spark
+draws from a `.ply`. The pages set Spark up for Brush's splats:
+- Brush's blur: 0.3 px² added to every splat, opacity left alone (classic 3DGS, not the anti-aliased kind).
+- Every splat drawn, with no level-of-detail thinning.
+- Positions at full precision. Half floats are millimetres off a few metres from the scan's origin.
+- Each splat drawn out to 3 standard deviations.
+
+A self-check keeps the three pages on the same versions and settings.
+
+No renderer can add detail the photos never had. The phone's AR camera frames are 1920 × 860, so from 2–4 m a pixel
+covers 2–3 mm of wall, and small print isn't legible even in the photos. For a sign that matters, take a few photos
+from about half a metre.
+
 **The scan archive (`C:\splats`): every capture, kept to back up.** Every ZIP or video SplatStation receives,
 however it came (USB, drag and drop, Wi-Fi, the inbox, a club import), is also kept in `C:\splats\<Building>\`
 under its own name (`Unsorted` when it has no building), and SplatStation never deletes anything there: deleting a
@@ -466,12 +484,12 @@ has other commits not on GitHub, or GitHub has commits this PC doesn't, or the f
 (`station/lib/publish.mjs`). It pushes with this PC's git and its saved GitHub sign-in, running the git in
 `C:\Program Files\Git` when the PATH SplatStation was started with has none: on the club PC, programs started from
 the desktop get a PATH without Git's folder, and the first try said "git isn't installed". Shared copies have no view-dependent colour (the `.splat` format keeps one colour per
-splat), so shiny surfaces look a little flatter than in SplatStation's viewer. The viewer page (`app/view.html`) uses
-the same renderer as SplatStation's, from jsDelivr; the app's offline cache leaves the splats out. The page downloads
-the splat itself (with a percentage) and hands the renderer the bytes from memory: GitHub Pages sends `.splat` files
-gzipped, with the compressed size as their length, and the renderer, which sizes its buffer from that length, failed
-on the first shared splat ("Could not load file"). The renderer's promises ignore a second argument to `then()`, so
-`await` never sees a failed load; the pages use `catch()` instead, and say what went wrong rather than "Loading…".
+splat), so shiny surfaces look a little flatter than in SplatStation's viewer. The viewer page (`app/view.html`) draws
+with Spark as SplatStation's viewer does (see "How the splats are drawn"); the app's offline cache leaves the splats
+out. The page downloads the splat itself and hands Spark the bytes. It counts the percentage against the size in
+`splat.json`, because GitHub Pages sends `.splat` files gzipped with the compressed size as their length, and it
+checks that the file came whole. (The renderer before Spark sized its buffer from that length and failed on the first
+shared splat with "Could not load file".)
 
 **Measure quality (optional).** Everything else said about a splat's quality is a guess from its photos and its
 camera solve. For a real number, tick *Measure quality (hold back every 12th photo)* under Defaults, or *Measure
@@ -705,6 +723,27 @@ Tested on this PC:
   out close to a wall) and on none in the other two. In the viewer: walking, mouse and touch look, the touch
   stick, ghost mode and landing, jumping from the mini-map, and back to orbiting. Only checked at a few frames
   per second in a preview window, not yet at full speed on the RTX 5080.
+- **Spark in place of gaussian-splats-3d** (Nov 2026), on the H Wing *Elevator entrance* splat (1.45 million
+  splats). Each renderer drew the splat from exactly where two of its photos were taken (photo 0049 was held back
+  from training, 0050 was not), and the result was compared with each photo:
+
+  | Renderer | Whole view | Signs |
+  |---|---|---|
+  | gaussian-splats-3d | 12.6–12.7 dB | 13.2–13.4 dB |
+  | Spark | 19.8–21.1 dB | 21.4–23.4 dB |
+  | A plain CPU renderer drawing it as Brush does | | 25.6 dB on 0050 |
+
+  Spark's detail (gradient energy) is 88–98% of the photos'; gaussian-splats-3d's was 21–49%. The 343 MB `.ply`
+  loads in about 2 s from the PC.
+
+  Then, in the browser, on a scratch SplatStation:
+  - SplatStation's viewer: orbit, Flip up and Start view (neither loads the splat again), walk mode, cropping on
+    (it re-crops, reloads where you are and goes back to walking), and "Show only what's removed".
+  - The building view in review mode: the splat loads, turns with its capture and hides with *Splats*.
+  - The club site's page, served gzipped the way GitHub Pages serves it: the full copy and the phones' copy, and
+    walk mode.
+
+  Not yet tried: a phone, the real SplatStation, or the live site.
 - **Hallway re-alignment (2.2)** in the new Practice hallway (18 m, door recesses both sides, posters and
   numbered doors, planked floor and tiled ceiling) and the Practice room, with photo-taking paused so a bad
   result couldn't spoil the next. Continuing a scan in a new, turned and shifted session locked in 2–4 s
@@ -778,7 +817,7 @@ app/js/data/      IndexedDB storage, settings, ZIP export, campus (ASU buildings
                   campusmap (the published campus summary, kept offline; completion by campusmodel's rules)
 app/js/ui/        screens
 app/data/         asu-buildings.json (from OpenStreetMap: node tools/asu-buildings.mjs refreshes it)
-app/view.html     a shared splat (?s=<name>), walk mode included (js/walk.js, a copy of station/web/walk.js);
+app/view.html     a shared splat (?s=<name>), drawn with Spark, walk mode included (js/walk.js, a copy of station/web/walk.js);
                   app/splats.html lists them; app/splats/ holds them (SplatStation's Share)
 crowd/            supabase-setup.sql + supabase-beta.sql (the club database: tables, private buckets, rules, views),
                   supabase-campus.sql + supabase-campus-2.sql (the summary behind the phone's Campus map),
@@ -792,7 +831,7 @@ station/          SplatStation: station.mjs (server, queue, inbox, merges), lib/
                   as text or binary, placement: the building view's data and placements, awake: keeping the PC
                   awake while there's work, files: the job list written so a stop can't spoil it, publish: sharing
                   a splat on the GitHub Pages site, archive: every capture kept in C:\splats for good),
-                  web/ (dashboard, viewer, walk.js: walk-mode collision shared with the self-checks, club, campus,
+                  web/ (dashboard, viewer (splats drawn with Spark), walk.js: walk-mode collision shared with the self-checks, club, campus,
                   building: the building view, place.js: placing captures on a footprint (shared with the
                   self-checks), plan.js: floor plans of where photos were taken)
 ```
