@@ -120,6 +120,16 @@ function newJob(file, opts = {}) {
   return job;
 }
 
+/**
+ * What a splat's walk map is built from (walkmap.mjs): its job's photos and scan area while the job is there, else
+ * its start view. `up`: the viewer's up when it's been flipped (none: the start view's).
+ */
+function walkInputsOf({ job = null, info = null, up = null }) {
+  const mode = (info && info.colmap && info.colmap.mode) || (job && job.colmap && job.colmap.mode) || null;
+  const pano = !!((info && info.pano) || (job && job.pano));
+  return walkInputs({ jobDir: job && job.dir, mode, view: info && info.view, up, pano, areas: info && info.crop && info.crop.areas });
+}
+
 /** Keep a job's capture in the scan archive (archive.mjs), saying where; a failure is said too, and nothing stops. */
 function keepInArchive(job) {
   if (!job.source || job.source.kind === 'merge' || !existsSync(job.source.file)) return;
@@ -721,9 +731,16 @@ const server = createServer(async (req, res) => {
           return sendJson(res, { error: `The club site has ${(usage.bytes / 1048576).toFixed(0)} MB of splats; this one (about ${(est.bytes / 1048576).toFixed(0)} MB) would take it past ${(SITE_BUDGET / 1048576).toFixed(0)} MB (GitHub Pages sites can be 1 GB). Unpublish one first.` }, 409);
         }
         say(`Publishing ${info.building} / ${info.room}: making a shareable copy (${est.full.toLocaleString()} of its ${est.splats.toLocaleString()} splats)…`);
+        // Its walk map goes too (walk mode on the site), the one this PC's viewer walks it with from its start view.
+        let walk = null;
+        try {
+          walk = await walkMapFor(file, walkInputsOf({ job: jobs.find((j) => j.id === info.jobId) || null, info }));
+        } catch (e) {
+          say(`${info.building} / ${info.room} goes on the site without walk mode: ${e.message || e}`);
+        }
         let share;
         try {
-          share = await writeShare({ root: REPO, folder, title: b.title, credit: b.credit });
+          share = await writeShare({ root: REPO, folder, title: b.title, credit: b.credit, walk });
         } catch (e) {
           return sendJson(res, { error: 'Could not make the shareable copy: ' + e.message }, 500);
         }
@@ -791,9 +808,7 @@ const server = createServer(async (req, res) => {
         job = info && jobs.find((j) => j.id === info.jobId);
       }
       if (!file || !/\.ply$/i.test(file) || !existsSync(file)) return sendJson(res, { error: 'Splat not found' }, 404);
-      const mode = (info && info.colmap && info.colmap.mode) || (job && job.colmap && job.colmap.mode) || null;
-      const pano = !!((info && info.pano) || (job && job.pano));
-      const inputs = walkInputs({ jobDir: job && job.dir, mode, view: info && info.view, up: up.length === 3 && up.every(Number.isFinite) ? up : null, pano, areas: info && info.crop && info.crop.areas });
+      const inputs = walkInputsOf({ job, info, up: up.length === 3 && up.every(Number.isFinite) ? up : null });
       try {
         return sendJson(res, await walkMapFor(file, inputs));
       } catch (e) {

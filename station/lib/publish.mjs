@@ -88,7 +88,11 @@ export function estimate(ply) {
  * @param {string} [o.credit] who to credit (shown under the title)
  * @returns {Promise<{name: string, files: string[], bytes: number, entry: object}>} files relative to the repository
  */
-export async function writeShare({ root, folder, title, credit = '' }) {
+/**
+ * Write a library splat's shareable copy into app/splats/<name>/ and list it. `walk`: its walk map (walkmap.mjs's
+ * walkMapFor), published as walk.json for walk mode on the site; without one the splat can't be walked there.
+ */
+export async function writeShare({ root, folder, title, credit = '', walk = null }) {
   const info = JSON.parse(readFileSync(join(folder, 'info.json'), 'utf8'));
   const index = readIndex(root);
   const name = info.published && info.published.name && index.splats.some((s) => s.name === info.published.name)
@@ -103,6 +107,11 @@ export async function writeShare({ root, folder, title, credit = '' }) {
   let light = null;
   if (est.light) light = await splatLod({ ply, out: join(dir, 'scene.light.splat'), max: LIGHT_MAX });
   if (existsSync(join(folder, 'thumb.jpg'))) copyFileSync(join(folder, 'thumb.jpg'), join(dir, 'thumb.jpg'));
+  // Where the floor is and what's in the way, a few kB (the cache key is this PC's business, so it stays here).
+  if (walk && walk.cells) {
+    const { key, ...map } = walk;
+    writeFileSync(join(dir, 'walk.json'), JSON.stringify(map));
+  }
   const size = (f) => statSync(join(dir, f)).size;
   const meta = {
     name, title: String(title || `${info.building || 'Splat'} · ${info.room || ''}`).trim().slice(0, 120),
@@ -111,6 +120,7 @@ export async function writeShare({ root, folder, title, credit = '' }) {
     photos: info.photos || null, splats: full.kept, original: full.count,
     files: { full: { file: 'scene.splat', splats: full.kept, bytes: size('scene.splat') }, ...(light ? { light: { file: 'scene.light.splat', splats: light.kept, bytes: size('scene.light.splat') } } : {}) },
     thumb: existsSync(join(dir, 'thumb.jpg')) ? 'thumb.jpg' : null,
+    walk: existsSync(join(dir, 'walk.json')) ? 'walk.json' : null, // walk mode (app/js/walk.js reads it)
     view: info.view || null, // start camera: position, lookAt, up (the splat's own coordinates)
   };
   writeJson(join(dir, 'splat.json'), meta);

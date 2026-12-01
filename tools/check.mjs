@@ -2870,27 +2870,36 @@ await (async () => {
     if (process.platform === 'win32' && existsSync(join(process.env.ProgramFiles || 'C:\\Program Files', 'Git', 'cmd', 'git.exe'))) assert.match(gitExe || '', /Git[\\/]cmd[\\/]git\.exe$/i, 'found in its install folder');
     PUB.useGit(gitExe || gitOnPath);
     assert.ok((await PUB.repoState(root)).ok);
-    share = await PUB.writeShare({ root, folder: lib, title: 'Tezt7, Hayden', credit: 'ASU 3D Campus Club' });
+    // With its walk map (walkMapFor's, cache key and all), for walk mode on the site.
+    const walkMap = { key: '2|123|456|0.000,1.000,0.000', version: 2, cell: 0.1, x0: -1, z0: -1, W: 2, H: 1, floorY: -1.5, eye: 1.6, rot: [1, 0, 0, 0, 1, 0, 0, 0, 1], scale: 1, start: { x: 0, z: 0, yaw: 0 }, cells: 'AQE=' };
+    share = await PUB.writeShare({ root, folder: lib, title: 'Tezt7, Hayden', credit: 'ASU 3D Campus Club', walk: walkMap });
     r = await PUB.commitAndPush(root, share.files, 'Publish splat: Tezt7');
   } finally {
     process.env.PATH = PATH;
   }
   assert.equal(share.name, 'hayden-library-concourse-tezt7-east-2026-11-29');
   const meta = JSON.parse(readFileSync(join(root, 'app', 'splats', share.name, 'splat.json'), 'utf8'));
-  assert.deepEqual([meta.title, meta.credit, meta.splats, meta.original, meta.files.full.file, meta.files.light, meta.thumb, meta.view.up], ['Tezt7, Hayden', 'ASU 3D Campus Club', 4, 5, 'scene.splat', undefined, 'thumb.jpg', [0, 1, 0]], 'a small splat gets no lighter copy; the see-through splat is left out');
+  assert.deepEqual([meta.title, meta.credit, meta.splats, meta.original, meta.files.full.file, meta.files.light, meta.thumb, meta.walk, meta.view.up], ['Tezt7, Hayden', 'ASU 3D Campus Club', 4, 5, 'scene.splat', undefined, 'thumb.jpg', 'walk.json', [0, 1, 0]], 'a small splat gets no lighter copy; the see-through splat is left out');
   assert.equal(readFileSync(join(root, 'app', 'splats', share.name, 'scene.splat')).length, 4 * 32);
+  const pubWalk = JSON.parse(readFileSync(join(root, 'app', 'splats', share.name, 'walk.json'), 'utf8'));
+  assert.ok(!('key' in pubWalk) && pubWalk.cells === 'AQE=' && pubWalk.eye === 1.6, 'the walk map goes on the site, without this PC\'s cache key');
+  // The site walks with SplatStation's own code: app/js/walk.js is a copy of station/web/walk.js, and stays one.
+  const src = (f) => readFileSync(new URL(f, import.meta.url), 'utf8').replace(/\r\n/g, '\n');
+  assert.equal(src('../app/js/walk.js'), src('../station/web/walk.js'), 'app/js/walk.js must stay the same as station/web/walk.js: change both');
   assert.ok(r.pushed && r.commit, JSON.stringify(r));
   assert.deepEqual(sh(root, 'show', '--name-only', '--format=', 'HEAD').split('\n').sort(),
-    ['scene.splat', 'splat.json', 'thumb.jpg'].map((f) => `app/splats/${share.name}/${f}`).concat('app/splats/index.json'), 'only the splat went in');
+    ['scene.splat', 'splat.json', 'thumb.jpg', 'walk.json'].map((f) => `app/splats/${share.name}/${f}`).concat('app/splats/index.json'), 'only the splat went in');
   assert.equal(sh(remote, 'rev-parse', 'main'), sh(root, 'rev-parse', 'HEAD'), 'and it is on "GitHub"');
   assert.equal(sh(root, 'diff', '--cached', '--name-only'), 'README.md', 'the work in progress is still staged, not committed');
   assert.deepEqual(PUB.readIndex(root).splats.map((s) => s.name), [share.name]);
   // Publishing would push other unpushed work too: refused, nothing committed.
   sh(root, 'commit', '-qm', 'local work');
   const again = await PUB.writeShare({ root, folder: lib, title: 'Tezt7 again' });
+  assert.ok(JSON.parse(readFileSync(join(root, 'app', 'splats', again.name, 'splat.json'), 'utf8')).walk === null && !existsSync(join(root, 'app', 'splats', again.name, 'walk.json')), 'no walk map: no walk mode on the site');
   await assert.rejects(PUB.commitAndPush(root, again.files, 'Publish splat'), /1 commit not on GitHub yet/);
   await PUB.restorePaths(root, again.files);
   assert.equal(JSON.parse(readFileSync(join(root, 'app', 'splats', share.name, 'splat.json'), 'utf8')).title, 'Tezt7, Hayden', 'the refused copy was put back as it was');
+  assert.ok(existsSync(join(root, 'app', 'splats', share.name, 'walk.json')), 'its walk map too');
   sh(root, 'reset', '-q', '--soft', 'HEAD~1');
   // GitHub has moved on: refused until it's pulled.
   const other = join(top, 'other');
@@ -2916,7 +2925,7 @@ await (async () => {
   // The sizes it keeps to (GitHub refuses files over 100 MB; a Pages site is 1 GB at most).
   assert.ok(PUB.FULL_MAX * 32 < 50 * 1048576 && PUB.SITE_BUDGET < 1024 * 1048576);
   passed++;
-  console.log('  ok sharing a splat: a lighter copy on the club site, committed alone and pushed (by the git in its install folder when PATH has none); refused when it would push other work or GitHub moved on');
+  console.log('  ok sharing a splat: a lighter copy and its walk map on the club site, committed alone and pushed (by the git in its install folder when PATH has none); refused when it would push other work or GitHub moved on');
 })();
 
 globalThis.fetch = realFetch;

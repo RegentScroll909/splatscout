@@ -452,9 +452,12 @@ Pages site: `https://regentscroll909.github.io/splatscout/view.html?s=<name>` op
 included, and `splats.html` lists everything shared. Give it a title and, if you like, a credit, then **Publish**.
 SplatStation makes a lighter copy in `app/splats/<name>/` (the 1.3 million splats that count most, as a `.splat`
 file of about 42 MB at most; for a splat over half a million splats, a 400,000-splat copy that phones load first,
-about 13 MB; its thumbnail; `splat.json` with the title and start view), lists it in `app/splats/index.json`,
-commits just those files and pushes `main`; GitHub puts it live a minute or two later. **Update** replaces the copy
-under the same link (after a new crop, say); **Unpublish** takes it off the site. The panel says how much the site
+about 13 MB; its thumbnail; its walk map, `walk.json`, a few kB; `splat.json` with the title and start view), lists
+it in `app/splats/index.json`, commits just those files and pushes `main`; GitHub puts it live a minute or two later.
+**Update** replaces the copy under the same link (after a new crop, say); **Unpublish** takes it off the site. On the
+site, **🚶 Walk** works as it does in SplatStation's viewer: W A S D and the mouse, or on a phone the left thumb to
+walk and the right to look; jump, ghost mode (G) and the map you can tap to go somewhere. It's the same walk map and
+the same code (`app/js/walk.js` is a copy of `station/web/walk.js`; the self-checks keep the two identical). The panel says how much the site
 holds. GitHub's limits set the sizes: a file can't be over 100 MB (50 MB draws a warning) and a Pages site can be 1 GB,
 so SplatStation keeps the shared splats under 800 MB, about 15 big ones. Everything pushed stays in the repository's
 history even after it's unpublished (and the repository is public), so share the splats worth sharing, and check
@@ -775,7 +778,8 @@ app/js/data/      IndexedDB storage, settings, ZIP export, campus (ASU buildings
                   campusmap (the published campus summary, kept offline; completion by campusmodel's rules)
 app/js/ui/        screens
 app/data/         asu-buildings.json (from OpenStreetMap: node tools/asu-buildings.mjs refreshes it)
-app/view.html     a shared splat (?s=<name>); app/splats.html lists them; app/splats/ holds them (SplatStation's Share)
+app/view.html     a shared splat (?s=<name>), walk mode included (js/walk.js, a copy of station/web/walk.js);
+                  app/splats.html lists them; app/splats/ holds them (SplatStation's Share)
 crowd/            supabase-setup.sql + supabase-beta.sql (the club database: tables, private buckets, rules, views),
                   supabase-campus.sql + supabase-campus-2.sql (the summary behind the phone's Campus map),
                   supabase-scans-only.sql (full scans only, points and missions from approved scans),

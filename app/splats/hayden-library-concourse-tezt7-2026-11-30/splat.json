@@ -23,6 +23,7 @@
   }
  },
  "thumb": "thumb.jpg",
+ "walk": "walk.json",
  "view": {
   "position": [
    1.705,

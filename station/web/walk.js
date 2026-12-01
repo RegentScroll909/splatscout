@@ -1,6 +1,8 @@
 // Walk mode for finished splats: the walk map SplatStation builds from a splat (station/lib/walkmap.mjs)
 // and a walker that keeps a body-sized circle out of walls and furniture, sliding along them.
-// Plain ES module with no DOM use, so the viewer and tools/check.mjs share it.
+// Plain ES module with no DOM use, so the viewer and tools/check.mjs share it. The club site's page for shared
+// splats (app/view.html) walks with the same code: app/js/walk.js is a copy of station/web/walk.js, kept
+// identical by tools/check.mjs, so change both or neither.
 
 export const NOTHING = 0; // no floor seen here (usually beyond a wall)
 export const FLOOR = 1; // walkable floor
