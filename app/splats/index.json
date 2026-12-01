@@ -1,6 +1,17 @@
 {
  "splats": [
   {
+   "name": "physical-science-h-wing-elevator-entrance-2026-12-01",
+   "title": "Physical Science H Wing · Elevator entrance",
+   "credit": "",
+   "building": "Physical Science H Wing",
+   "room": "Elevator entrance",
+   "published": "2026-12-01T00:55:48.103Z",
+   "splats": 1299702,
+   "bytes": 54346161,
+   "thumb": "thumb.jpg"
+  },
+  {
    "name": "hayden-library-concourse-tezt7-2026-11-30",
    "title": "Hayden Library Concourse · Test5",
    "credit": "",

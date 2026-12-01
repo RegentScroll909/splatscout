@@ -1,0 +1,48 @@
+{
+ "name": "physical-science-h-wing-elevator-entrance-2026-12-01",
+ "title": "Physical Science H Wing · Elevator entrance",
+ "credit": "",
+ "building": "Physical Science H Wing",
+ "room": "Elevator entrance",
+ "level": "3",
+ "captured": "2026-12-01T00:46:44.370Z",
+ "published": "2026-12-01T00:55:48.103Z",
+ "photos": 979,
+ "splats": 1299702,
+ "original": 1452061,
+ "files": {
+  "full": {
+   "file": "scene.splat",
+   "splats": 1299702,
+   "bytes": 41590464
+  },
+  "light": {
+   "file": "scene.light.splat",
+   "splats": 398235,
+   "bytes": 12743520
+  }
+ },
+ "thumb": "thumb.jpg",
+ "view": {
+  "position": [
+   0.375,
+   0.16,
+   1.182
+  ],
+  "lookAt": [
+   1.089,
+   -0.493,
+   0.035
+  ],
+  "up": [
+   -0.034,
+   0.999,
+   -0.017
+  ],
+  "center": [
+   -0.07,
+   0.114,
+   1.061
+  ]
+ }
+}
