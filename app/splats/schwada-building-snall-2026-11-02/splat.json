@@ -1,0 +1,48 @@
+{
+ "name": "schwada-building-snall-2026-11-02",
+ "title": "Hayden Library - small section",
+ "credit": "",
+ "building": "Schwada Building",
+ "room": "Snall",
+ "level": "",
+ "captured": "2026-11-02T09:02:02.899Z",
+ "published": "2026-12-01T00:57:05.043Z",
+ "photos": 1052,
+ "splats": 1297173,
+ "original": 2122040,
+ "files": {
+  "full": {
+   "file": "scene.splat",
+   "splats": 1297173,
+   "bytes": 41509536
+  },
+  "light": {
+   "file": "scene.light.splat",
+   "splats": 398250,
+   "bytes": 12744000
+  }
+ },
+ "thumb": "thumb.jpg",
+ "view": {
+  "position": [
+   -1.525,
+   0.087,
+   -0.357
+  ],
+  "lookAt": [
+   -2.597,
+   -0.718,
+   -1.03
+  ],
+  "up": [
+   -0.049,
+   0.998,
+   -0.043
+  ],
+  "center": [
+   -0.736,
+   0.11,
+   -0.823
+  ]
+ }
+}

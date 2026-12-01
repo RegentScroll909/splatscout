@@ -1,6 +1,17 @@
 {
  "splats": [
   {
+   "name": "schwada-building-snall-2026-11-02",
+   "title": "Hayden Library - small section",
+   "credit": "",
+   "building": "Schwada Building",
+   "room": "Snall",
+   "published": "2026-12-01T00:57:05.043Z",
+   "splats": 1297173,
+   "bytes": 54268464,
+   "thumb": "thumb.jpg"
+  },
+  {
    "name": "physical-science-h-wing-elevator-entrance-2026-12-01",
    "title": "Physical Science H Wing · Elevator entrance",
    "credit": "",
