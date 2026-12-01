@@ -1,0 +1,48 @@
+{
+ "name": "hayden-library-concourse-next-to-stair-exit-2026-11-30",
+ "title": "Hayden Library Concourse · Next to stair exit",
+ "credit": "",
+ "building": "Hayden Library Concourse",
+ "room": "Next to stair exit",
+ "level": "-1",
+ "captured": "2026-11-30T08:25:56.629Z",
+ "published": "2026-12-01T01:13:28.442Z",
+ "photos": 1026,
+ "splats": 1297255,
+ "original": 2854826,
+ "files": {
+  "full": {
+   "file": "scene.splat",
+   "splats": 1297255,
+   "bytes": 41512160
+  },
+  "light": {
+   "file": "scene.light.splat",
+   "splats": 397978,
+   "bytes": 12735296
+  }
+ },
+ "thumb": "thumb.jpg",
+ "view": {
+  "position": [
+   11.878,
+   0.13,
+   -4.439
+  ],
+  "lookAt": [
+   10.595,
+   -0.54,
+   -4.833
+  ],
+  "up": [
+   -0.044,
+   0.999,
+   0.016
+  ],
+  "center": [
+   9.163,
+   0.103,
+   -2.115
+  ]
+ }
+}
