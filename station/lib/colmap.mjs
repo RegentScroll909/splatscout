@@ -15,22 +15,19 @@ import { quatFromRotation } from '../../app/js/core/math.js';
  */
 export async function viewHint(colmap, modelDir, tmpDir) {
   mkdirSync(tmpDir, { recursive: true });
+  // A text copy of the model, kept beside the job for the tools that read text (placement.mjs, walk maps).
   await run(colmap, ['model_converter', '--input_path', modelDir, '--output_path', tmpDir, '--output_type', 'TXT']);
-  const { readFileSync } = await import('node:fs');
-  const lines = readFileSync(join(tmpDir, 'images.txt'), 'utf8').split('\n').filter((l) => l && !l.startsWith('#'));
-  const cams = [];
-  for (let i = 0; i < lines.length; i += 2) {
-    const p = lines[i].trim().split(/\s+/);
-    if (p.length < 10) continue;
-    const [qw, qx, qy, qz, tx, ty, tz] = p.slice(1, 8).map(Number);
-    const R = [
-      [1 - 2 * (qy * qy + qz * qz), 2 * (qx * qy - qz * qw), 2 * (qx * qz + qy * qw)],
-      [2 * (qx * qy + qz * qw), 1 - 2 * (qx * qx + qz * qz), 2 * (qy * qz - qx * qw)],
-      [2 * (qx * qz - qy * qw), 2 * (qy * qz + qx * qw), 1 - 2 * (qx * qx + qy * qy)],
-    ];
-    const C = [0, 1, 2].map((j) => -(R[0][j] * tx + R[1][j] * ty + R[2][j] * tz));
-    cams.push({ name: p[9], C, fwd: R[2], up: R[1].map((v) => -v) });
+  // The cameras from the model itself (binary when it is), a photo at a time. Read as one string, a big scan's
+  // images.txt failed ("Cannot create a string longer than 0x1fffffe8 characters": 575 MB for 1,397 photos) and
+  // its splat had no start view, so the viewer opened it upside down.
+  const { readModel } = await import('./colmapmodel.mjs');
+  let model;
+  try {
+    model = await readModel(modelDir, { points: false });
+  } catch {
+    model = await readModel(tmpDir, { points: false });
   }
+  const cams = model.images.map((im) => ({ name: im.name, C: im.C, fwd: im.fwd, up: im.up }));
   if (!cams.length) return null;
   cams.sort((a, b) => (a.name < b.name ? -1 : 1));
   const up = [0, 0, 0];

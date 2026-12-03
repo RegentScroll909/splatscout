@@ -1134,7 +1134,14 @@ test('station reads camera centres from COLMAP text and binary models alike', ()
     parts.push(h, Buffer.from(c.name + '\0'), n, Buffer.alloc(24));
   });
   writeFileSync(join(binDir, 'images.bin'), Buffer.concat(parts));
-  for (const dir of [txtDir, binDir]) {
+  // Text with Windows line ends, read in pieces: a big scan's images.txt is longer than Node's longest string
+  // (575 MB for 1,397 photos). A long 2-D points line puts the next photo's line across the first 4 MB read.
+  const crDir = join(walkDir, 'crlf');
+  mkdirSync(crDir);
+  const head = (c, i) => `${i + 1} ${q.join(' ')} ${t(c.C).join(' ')} 1 ${c.name}\r\n`;
+  const first = '# Image list\r\n' + head(cams[0], 0), padTo = (1 << 22) - 20 - first.length - 2;
+  writeFileSync(join(crDir, 'images.txt'), first + '1 2 -1 '.repeat(padTo / 7 + 1).slice(0, padTo) + '\r\n' + head(cams[1], 1) + '\r\n' + head(cams[2], 2) + '10 20 -1\r\n');
+  for (const dir of [txtDir, binDir, crDir]) {
     const got = readCameras(dir);
     assert.equal(got.length, 3, dir);
     got.forEach((g, i) => {

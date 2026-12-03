@@ -92,8 +92,11 @@ class Reader {
   }
 }
 
-/** Every line of a text file, read in chunks (COLMAP's images.txt runs to hundreds of MB). */
-function eachLine(file, fn) {
+/**
+ * Every line of a text file, read in chunks. COLMAP's images.txt runs to hundreds of MB (575 MB for a 1,397-photo
+ * scan), past the longest string Node can make (0x1fffffe8 characters), so it can't be read in one go.
+ */
+export function eachLine(file, fn) {
   const fd = openSync(file, 'r'), buf = Buffer.alloc(1 << 22), dec = new StringDecoder('utf8');
   let rest = '', pos = 0;
   try {

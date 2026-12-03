@@ -7,6 +7,7 @@
 import { openSync, readSync, closeSync, statSync, existsSync, readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { readHeader } from './crop.mjs';
+import { eachLine } from './colmapmodel.mjs';
 import { NOTHING, FLOOR, BLOCK, encodeCells } from '../web/walk.js';
 
 export const WALKMAP_VERSION = 2;
@@ -40,12 +41,19 @@ export function readCameras(modelDir) {
   const out = [];
   const txt = join(modelDir, 'images.txt'), bin = join(modelDir, 'images.bin');
   if (existsSync(txt)) {
-    // Two lines per image; the second (its 2-D points) may be empty, so only comments are dropped.
-    const lines = readFileSync(txt, 'utf8').split(/\r?\n/).filter((l) => !l.startsWith('#'));
-    for (let i = 0; i + 1 < lines.length; i += 2) {
-      const p = lines[i].trim().split(/\s+/);
+    // Two lines per image; the second (its 2-D points) may be empty, so only comments are dropped. Read line by
+    // line: a big scan's images.txt is longer than the longest string Node can make.
+    let header = true;
+    eachLine(txt, (l) => {
+      if (l.startsWith('#')) return;
+      if (!header) {
+        header = true;
+        return;
+      }
+      header = false;
+      const p = l.trim().split(/\s+/);
       if (p.length >= 10) out.push(camFrom(p[9], ...p.slice(1, 8).map(Number)));
-    }
+    });
   } else if (existsSync(bin)) {
     const b = readFileSync(bin);
     let o = 8;
