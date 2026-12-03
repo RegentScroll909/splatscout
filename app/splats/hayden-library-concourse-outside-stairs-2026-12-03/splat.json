@@ -1,0 +1,49 @@
+{
+ "name": "hayden-library-concourse-outside-stairs-2026-12-03",
+ "title": "Hayden Library Concourse · Outside stairs",
+ "credit": "",
+ "building": "Hayden Library Concourse",
+ "room": "Outside stairs",
+ "level": "1",
+ "captured": "2026-12-03T03:38:16.205Z",
+ "published": "2026-12-03T04:54:03.544Z",
+ "photos": 1397,
+ "splats": 1298712,
+ "original": 4977193,
+ "files": {
+  "full": {
+   "file": "scene.splat",
+   "splats": 1298712,
+   "bytes": 41558784
+  },
+  "light": {
+   "file": "scene.light.splat",
+   "splats": 398544,
+   "bytes": 12753408
+  }
+ },
+ "thumb": "thumb.jpg",
+ "walk": "walk.json",
+ "view": {
+  "position": [
+   -0.879,
+   0.067,
+   0.268
+  ],
+  "lookAt": [
+   -1.88,
+   -0.482,
+   -0.705
+  ],
+  "up": [
+   -0.053,
+   0.998,
+   -0.044
+  ],
+  "center": [
+   0.425,
+   -0.004,
+   -1.541
+  ]
+ }
+}
