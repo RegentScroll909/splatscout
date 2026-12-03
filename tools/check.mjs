@@ -975,7 +975,7 @@ test('station crop keeps the big background splats and can be changed or undone 
 // Floor at y = -1.4 over x 0–6, z 0–4 with a shiny hole in it; textured walls at z = 0, x = 0 and
 // x = 3 (doorway at z 1.5–2.5); a plain wall at x = 6 made of a few big flat splats; no wall at
 // z = 4 (the floor just ends); a table in the second room; faint floaters in mid-air.
-const { buildWalkMap, readCameras } = await import('../station/lib/walkmap.mjs');
+const { buildWalkMap, readCameras, walkMapFor } = await import('../station/lib/walkmap.mjs');
 const { decodeMap, Walker, FLOOR, BLOCK, toScene, toWalk } = await import('../station/web/walk.js');
 function walkScene() {
   const s = [];
@@ -1096,7 +1096,37 @@ test('walk map: an upside-down splat at an unknown scale comes out the same', ()
 });
 
 const { reachable, barrierWalls, distanceField } = await import('../station/web/walk.js');
-test('walk barriers: a see-through wall where walking stops, closing gaps too narrow to walk and leaving out specks', () => {
+// The scan area's outline (the crop outline) is kept with the walk map, in its frame, and so goes to the site in
+// walk.json. Here: round the first room of the upside-down, half-size splat, in that splat's own coordinates. A map
+// cached before maps kept their outline gets it from the same inputs.
+const flipOutline = [[0.1, -0.1], [1.45, -0.1], [1.45, -1.9], [0.1, -1.9]];
+const flipInputs = { cams: walkCams(0.5, true), up: [0, -1, 0], metric: false, polys: [flipOutline] };
+const outlinedRaw = await walkMapFor(join(walkDir, 'flipped.ply'), flipInputs);
+{
+  const cache = join(walkDir, 'flipped.walk.json'), { outline, ...before } = JSON.parse(readFileSync(cache, 'utf8'));
+  assert.ok(outline && outline.length === 1, 'the cached map has its outline');
+  writeFileSync(cache, JSON.stringify(before));
+}
+const outlinedOld = await walkMapFor(join(walkDir, 'flipped.ply'), flipInputs);
+test('walk barriers: on the scan area\'s outline (the crop outline), the whole of it, in the splat\'s own coordinates', () => {
+  const m = decodeMap(outlinedRaw);
+  assert.deepEqual(outlinedOld.outline, outlinedRaw.outline, 'a map cached without its outline gets the same one');
+  const g = barrierWalls(m);
+  assert.ok(g.along === 'outline' && g.rise.length === 4 * 6, 'a wall on each side, none round the table or along the walls');
+  const corners = [];
+  for (let v = 0; v < g.rise.length; v++) {
+    const p = g.position.subarray(v * 3, v * 3 + 3);
+    assert.ok(Math.abs(toWalk(m, p)[1] - (m.floorY + g.rise[v])) < 1e-3, 'upside down: from the floor up');
+    const corner = flipOutline.findIndex(([x, z]) => Math.hypot(p[0] - x, p[2] - z) < 2e-3);
+    assert.ok(corner >= 0, `every corner of a wall on a corner of the outline (${p[0].toFixed(3)}, ${p[2].toFixed(3)})`);
+    corners.push(corner);
+  }
+  const sides = [];
+  for (let v = 0; v < corners.length; v += 6) sides.push([...new Set(corners.slice(v, v + 6))].sort().join('-'));
+  assert.deepEqual(sides.sort(), ['0-1', '0-3', '1-2', '2-3'], 'all four sides, the last corner back to the first too');
+});
+
+test('walk barriers without a scan outline: where walking stops, closing gaps too narrow to walk and leaving out specks', () => {
   // A 2 m room with a post in it, a 30 cm corridor (narrower than the body) and a 60 cm one off it, and a speck of
   // floor on its own.
   const W = 40, H = 30, cell = 0.1, cells = new Uint8Array(W * H);
@@ -1112,8 +1142,19 @@ test('walk barriers: a see-through wall where walking stops, closing gaps too na
   assert.ok(at(22, 11) && !at(24, 11) && !at(30, 11), 'the 30 cm corridor is closed off at its mouth');
   assert.ok(at(30, 15) && at(34, 20), 'the 60 cm corridor, all of it');
   assert.ok(!at(36, 2), 'no speck of floor too small to stand on');
-  const { position, rise } = barrierWalls(map);
-  assert.ok(position.length && position.length === rise.length * 3 && position.length % 18 === 0, 'two triangles a side');
+  const { position, rise, along } = barrierWalls(map);
+  assert.ok(along === 'floor' && position.length && position.length === rise.length * 3 && position.length % 18 === 0, 'two triangles a side');
+  assert.equal(barrierWalls({ ...map, outline: [] }).along, 'floor', 'an empty outline (no scan area) is the same');
+  assert.equal(barrierWalls({ ...map, outline: [[[0.5, 0.5], [3.3, 0.5], [3.3, 2.4], [0.5, 2.4]]] }).rise.length, 4 * 6, 'with one, just its four sides');
+  // Two outlines that overlap (a capture merged from two phones): round both together, none where they overlap.
+  const two = barrierWalls({ ...map, outline: [[[0, 0], [2, 0], [2, 2], [0, 2]], [[1, 1], [3, 1], [3, 3], [1, 3]]] });
+  let around = 0;
+  for (let v = 0; v < two.rise.length; v += 6) {
+    const [ax, , az] = two.position.subarray(v * 3, v * 3 + 3), [bx, , bz] = two.position.subarray(v * 3 + 3, v * 3 + 6);
+    around += Math.hypot(bx - ax, bz - az);
+    assert.ok(!((ax + bx) / 2 > 1 && (ax + bx) / 2 < 2 && (az + bz) / 2 > 1 && (az + bz) / 2 < 2), 'no wall where the two overlap');
+  }
+  assert.ok(Math.abs(around - 12) < 1e-5, `round both together, 12 m: ${around.toFixed(3)} m`);
   const pts = [];
   for (let v = 0; v < rise.length; v++) {
     const [x, y, z] = position.subarray(v * 3, v * 3 + 3);
@@ -1141,7 +1182,7 @@ test('walk barriers: a see-through wall where walking stops, closing gaps too na
   const src = (f) => readFileSync(new URL(f, import.meta.url), 'utf8');
   for (const name of ['station/web/viewer.html', 'app/view.html']) {
     const page = src('../' + name);
-    assert.ok(page.includes('id="barriers"') && page.includes("e.code === 'KeyB'") && page.includes('barrierWalls(walk.map)'), `${name}: the Barriers switch`);
+    assert.ok(page.includes('id="barriers"') && page.includes("e.code === 'KeyB'") && page.includes('barrierWalls(walk.map)') && page.includes('barrier.along = g.along'), `${name}: the Barriers switch`);
   }
 });
 
@@ -3005,7 +3046,7 @@ await (async () => {
     PUB.useGit(gitExe || gitOnPath);
     assert.ok((await PUB.repoState(root)).ok);
     // With its walk map (walkMapFor's, cache key and all), for walk mode on the site.
-    const walkMap = { key: '2|123|456|0.000,1.000,0.000', version: 2, cell: 0.1, x0: -1, z0: -1, W: 2, H: 1, floorY: -1.5, eye: 1.6, rot: [1, 0, 0, 0, 1, 0, 0, 0, 1], scale: 1, start: { x: 0, z: 0, yaw: 0 }, cells: 'AQE=' };
+    const walkMap = { key: '2|123|456|0.000,1.000,0.000', version: 2, cell: 0.1, x0: -1, z0: -1, W: 2, H: 1, floorY: -1.5, eye: 1.6, rot: [1, 0, 0, 0, 1, 0, 0, 0, 1], scale: 1, start: { x: 0, z: 0, yaw: 0 }, outline: [[[-1, -1], [0.5, -1], [0, 0]]], cells: 'AQE=' };
     share = await PUB.writeShare({ root, folder: lib, title: 'Tezt7, Hayden', credit: 'ASU 3D Campus Club', walk: walkMap });
     r = await PUB.commitAndPush(root, share.files, 'Publish splat: Tezt7');
   } finally {
@@ -3016,7 +3057,7 @@ await (async () => {
   assert.deepEqual([meta.title, meta.credit, meta.splats, meta.original, meta.files.full.file, meta.files.light, meta.thumb, meta.walk, meta.view.up], ['Tezt7, Hayden', 'ASU 3D Campus Club', 4, 5, 'scene.splat', undefined, 'thumb.jpg', 'walk.json', [0, 1, 0]], 'a small splat gets no lighter copy; the see-through splat is left out');
   assert.equal(readFileSync(join(root, 'app', 'splats', share.name, 'scene.splat')).length, 4 * 32);
   const pubWalk = JSON.parse(readFileSync(join(root, 'app', 'splats', share.name, 'walk.json'), 'utf8'));
-  assert.ok(!('key' in pubWalk) && pubWalk.cells === 'AQE=' && pubWalk.eye === 1.6, 'the walk map goes on the site, without this PC\'s cache key');
+  assert.ok(!('key' in pubWalk) && pubWalk.cells === 'AQE=' && pubWalk.eye === 1.6 && JSON.stringify(pubWalk.outline) === '[[[-1,-1],[0.5,-1],[0,0]]]', 'the walk map goes on the site with its scan outline (the barriers), without this PC\'s cache key');
   // The site walks with SplatStation's own code: app/js/walk.js is a copy of station/web/walk.js, and stays one.
   const src = (f) => readFileSync(new URL(f, import.meta.url), 'utf8').replace(/\r\n/g, '\n');
   assert.equal(src('../app/js/walk.js'), src('../station/web/walk.js'), 'app/js/walk.js must stay the same as station/web/walk.js: change both');

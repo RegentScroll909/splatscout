@@ -212,6 +212,17 @@ function distToPoly(poly, x, z) {
 }
 
 /**
+ * Scan-area outlines (splat x, z, as the crop keeps them) in a walk map's frame: [[[x, z], …], …] in its metres, to
+ * the millimetre. The map's floor stops at them, and the viewers' barriers (walk.js barrierWalls) stand on them.
+ */
+export function scanOutline(polys, R, k) {
+  return (polys || []).filter((p) => p && p.length >= 3).map((poly) => poly.map(([x, z]) => {
+    const p = mul(R, [x, 0, z]);
+    return [+(p[0] * k).toFixed(3), +(p[2] * k).toFixed(3)];
+  }));
+}
+
+/**
  * @param {string} plyFile
  * @param {object} o
  * @param {Array<{name, C, fwd}>} o.cams camera centres/directions in splat coordinates (the phone's path)
@@ -371,16 +382,13 @@ export async function buildWalkMap(plyFile, { cams = [], up = [0, 1, 0], metric 
   }
   for (let c = 0; c < W * H; c++) if (cells[c] === NOTHING && !outside[c]) cells[c] = FLOOR;
   // Stay inside the scan area marked on the phone.
-  if (polys.length) {
-    const P2s = polys.map((poly) => poly.map(([x, z]) => {
-      const p = mul(R, [x, 0, z]);
-      return [p[0] * k, p[2] * k];
-    }));
+  const outline = scanOutline(polys, R, k);
+  if (outline.length) {
     for (let j = 0; j < H; j++) for (let i = 0; i < W; i++) {
       const c = j * W + i;
       if (cells[c] !== FLOOR) continue;
       const x = gx0 + (i + 0.5) * cell, z = gz0 + (j + 0.5) * cell;
-      if (!P2s.some((P2) => insidePoly(P2, x, z) || distToPoly(P2, x, z) <= 0.25)) cells[c] = NOTHING;
+      if (!outline.some((P2) => insidePoly(P2, x, z) || distToPoly(P2, x, z) <= 0.25)) cells[c] = NOTHING;
     }
   }
 
@@ -395,6 +403,7 @@ export async function buildWalkMap(plyFile, { cams = [], up = [0, 1, 0], metric 
     floorY: F, eye, floorGuessed, metric,
     rot: R, scale: k,
     start: { x: first.C[0], z: first.C[2], yaw: Math.atan2(first.fwd[0], first.fwd[2]) },
+    outline, // the scan area's outlines (scanOutline), none without one
     // floorArea: the floor of the space the photos were taken in (m², in metres only when `metric`); none when the
     // map had to be coarse to fit (a huge space, or a solve that scattered its cameras)
     stats: { splats: sp.total, used: sp.n, floorCells, blockCells, floorArea: cell <= 0.25 ? Math.round(spaceCells * cell * cell * 10) / 10 : null },
@@ -502,7 +511,8 @@ export async function walkMapFor(plyFile, inputs) {
   if (existsSync(cacheFile)) {
     try {
       const c = JSON.parse(readFileSync(cacheFile, 'utf8'));
-      if (c.key === key) return c;
+      // A map kept from before maps had their outline gets it here rather than being built again.
+      if (c.key === key) return c.outline ? c : { ...c, outline: scanOutline(inputs.polys, c.rot, c.scale) };
     } catch {}
   }
   if (building.has(cacheFile)) return building.get(cacheFile);

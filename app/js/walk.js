@@ -206,7 +206,7 @@ const SQUARES = [[], [[3, 0]], [[0, 1]], [[3, 1]], [[1, 2]], [[3, 0], [1, 2]], [
  * The edge of an area of cells (mask: 1 inside) as line segments in the walk frame, [x1, z1, x2, z2, ...]: along
  * the cells' sides, with corners cut at 45°. Outside the map counts as outside the area.
  */
-export function outline(map, mask) {
+export function areaEdge(map, mask) {
   const { W, H, cell, x0, z0 } = map;
   const at = (i, j) => (i < 0 || j < 0 || i >= W || j >= H ? 0 : mask[j * W + i]);
   const out = [], h = cell / 2;
@@ -222,13 +222,55 @@ export function outline(map, mask) {
   return new Float32Array(out);
 }
 
+function insideLoop(p, x, z) {
+  let inside = false;
+  for (let i = 0, j = p.length - 1; i < p.length; j = i++) {
+    const [xi, zi] = p[i], [xj, zj] = p[j];
+    if (zi > z !== zj > z && x < ((xj - xi) * (z - zi)) / (zj - zi) + xi) inside = !inside;
+  }
+  return inside;
+}
+
 /**
- * See-through walls where walking stops, for the viewers' Barriers switch: along the edge of the floor the body can
- * reach (reachable), `height` metres up from the floor. Triangles in splat coordinates (`position`, x y z each),
- * with `rise` 0 along the floor and 1 along the top, so the page can fade them upwards.
+ * The edge of the area inside any of some outlines (closed loops of [x, z]) as line segments [x1, z1, x2, z2, ...]:
+ * their sides, less the parts inside another of them. Merged captures have an outline per phone, and they overlap.
+ */
+export function loopsEdge(loops) {
+  const out = [];
+  loops.forEach((p, n) => {
+    const others = loops.filter((_, m) => m !== n);
+    p.forEach(([bx, bz], i) => {
+      const [ax, az] = p[(i || p.length) - 1]; // closed: the last corner back to the first too
+      const rx = bx - ax, rz = bz - az, cut = [0, 1];
+      for (const q of others) {
+        q.forEach(([dx, dz], j) => {
+          const [cx, cz] = q[(j || q.length) - 1], sx = dx - cx, sz = dz - cz, den = rx * sz - rz * sx;
+          if (Math.abs(den) < 1e-12) return;
+          const t = ((cx - ax) * sz - (cz - az) * sx) / den, u = ((cx - ax) * rz - (cz - az) * rx) / den;
+          if (t > 0 && t < 1 && u >= 0 && u <= 1) cut.push(t);
+        });
+      }
+      cut.sort((s, t) => s - t);
+      for (let k = 1; k < cut.length; k++) {
+        const t0 = cut[k - 1], t1 = cut[k], tm = (t0 + t1) / 2;
+        if (t1 - t0 < 1e-9 || others.some((q) => insideLoop(q, ax + rx * tm, az + rz * tm))) continue;
+        out.push(ax + rx * t0, az + rz * t0, ax + rx * t1, az + rz * t1);
+      }
+    });
+  });
+  return out;
+}
+
+/**
+ * See-through walls for the viewers' Barriers switch, `height` metres up from the floor: on the scan area's outline
+ * (map.outline, the crop outline the floor stops at), to show where the scanned part ends. A map without one (a splat
+ * made without AR positions, or shared before maps kept their outline) gets them along the edge of the floor the
+ * body can reach instead. Triangles in splat coordinates (`position`, x y z each), with `rise` 0 along the floor and
+ * 1 along the top, so the page can fade them upwards; `along`: 'outline' or 'floor'.
  */
 export function barrierWalls(map, { height = 1, radius = WALK.radius } = {}) {
-  const seg = outline(map, reachable(map, radius));
+  const loops = (map.outline || []).filter((p) => p.length >= 3);
+  const seg = loops.length ? loopsEdge(loops) : areaEdge(map, reachable(map, radius));
   const n = seg.length / 4, position = new Float32Array(n * 18), rise = new Float32Array(n * 6);
   const y0 = map.floorY, y1 = map.floorY + height;
   let o = 0, k = 0;
@@ -246,5 +288,5 @@ export function barrierWalls(map, { height = 1, radius = WALK.radius } = {}) {
     put(bx, y1, bz, 1);
     put(ax, y1, az, 1);
   }
-  return { position, rise };
+  return { position, rise, along: loops.length ? 'outline' : 'floor' };
 }
