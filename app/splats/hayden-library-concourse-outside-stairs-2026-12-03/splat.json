@@ -6,20 +6,20 @@
  "room": "Outside stairs",
  "level": "1",
  "captured": "2026-12-03T03:38:16.205Z",
- "published": "2026-12-03T04:54:03.544Z",
+ "published": "2026-12-03T19:48:03.562Z",
  "photos": 1397,
- "splats": 1298712,
+ "splats": 2591647,
  "original": 4977193,
  "files": {
   "full": {
-   "file": "scene.splat",
-   "splats": 1298712,
-   "bytes": 41558784
+   "file": "scene.spz",
+   "splats": 2591647,
+   "bytes": 42003091
   },
   "light": {
-   "file": "scene.light.splat",
-   "splats": 398544,
-   "bytes": 12753408
+   "file": "scene.light.spz",
+   "splats": 795610,
+   "bytes": 13003275
   }
  },
  "thumb": "thumb.jpg",
