@@ -731,16 +731,19 @@ const server = createServer(async (req, res) => {
           return sendJson(res, { error: `The club site has ${(usage.bytes / 1048576).toFixed(0)} MB of splats; this one (about ${(est.bytes / 1048576).toFixed(0)} MB) would take it past ${(SITE_BUDGET / 1048576).toFixed(0)} MB (GitHub Pages sites can be 1 GB). Unpublish one first.` }, 409);
         }
         say(`Publishing ${info.building} / ${info.room}: making a shareable copy (${est.full.toLocaleString()} of its ${est.splats.toLocaleString()} splats)…`);
-        // Its walk map goes too (walk mode on the site), the one this PC's viewer walks it with from its start view.
-        let walk = null;
+        // Its walk map goes too (walk mode on the site), the one this PC's viewer walks it with from its start view. Its
+        // photos say which splats the copy keeps, when the splat has no cameras kept beside it (publish.mjs photoSpots).
+        let walk = null, cams = null;
         try {
-          walk = await walkMapFor(file, walkInputsOf({ job: jobs.find((j) => j.id === info.jobId) || null, info }));
+          const inputs = walkInputsOf({ job: jobs.find((j) => j.id === info.jobId) || null, info });
+          cams = inputs.cams;
+          walk = await walkMapFor(file, inputs);
         } catch (e) {
           say(`${info.building} / ${info.room} goes on the site without walk mode: ${e.message || e}`);
         }
         let share;
         try {
-          share = await writeShare({ root: REPO, folder, title: b.title, credit: b.credit, walk });
+          share = await writeShare({ root: REPO, folder, title: b.title, credit: b.credit, walk, cams });
         } catch (e) {
           return sendJson(res, { error: 'Could not make the shareable copy: ' + e.message }, 500);
         }

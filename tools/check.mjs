@@ -2995,6 +2995,70 @@ await (async () => {
 })();
 
 await (async () => {
+  // The club site's copies: SPZ (what Spark reads, about half the bytes of .splat), of the splats that look biggest from
+  // where the photos were taken. With the biggest ones instead, Outside stairs lost the lettering on its bins (Dec 2026).
+  const { splatLod, readSpz, nearestDistance, quatOf } = await import('../station/lib/splatlod.mjs');
+  // The nearest photo, by k-d tree: the same as looking at every one.
+  let seed = 7;
+  const rnd = () => ((seed = (seed * 16807) % 2147483647) / 2147483647) * 20 - 10;
+  const spots = Array.from({ length: 300 }, () => [rnd(), rnd() / 5, rnd()]);
+  const nearest = nearestDistance(spots);
+  for (let t = 0; t < 2000; t++) {
+    const q = [rnd() * 2, rnd(), rnd() * 2];
+    near([nearest(...q)], [Math.min(...spots.map((p) => Math.hypot(p[0] - q[0], p[1] - q[1], p[2] - q[2])))], 1e-9, 'nearest photo');
+  }
+  near([nearestDistance([[1, 2, 3]])(1, 2, 7), nearestDistance([[0, 0, 0], [0, 0, 0], [5, 0, 0]])(4, 0, 0)], [4, 1], 1e-12, 'one photo; the same spot twice');
+  assert.equal(nearestDistance([])(0, 0, 0), Infinity);
+
+  const props = ['x', 'y', 'z', 'f_dc_0', 'f_dc_1', 'f_dc_2', 'opacity', 'scale_0', 'scale_1', 'scale_2', 'rot_0', 'rot_1', 'rot_2', 'rot_3'];
+  const plyOf = (rows) => {
+    const body = Buffer.alloc(rows.length * props.length * 4);
+    rows.forEach((r, i) => r.forEach((v, k) => body.writeFloatLE(v, (i * props.length + k) * 4)));
+    return Buffer.concat([Buffer.from(`ply\nformat binary_little_endian 1.0\nelement vertex ${rows.length}\n${props.map((p) => `property float ${p}\n`).join('')}end_header\n`, 'latin1'), body]);
+  };
+  const logit = (a) => Math.log(a / (1 - a)), s45 = Math.SQRT1_2;
+  // [x, y, z, colour (degree-0 harmonic) ×3, opacity logit, log sizes ×3, turn (w, x, y, z)]
+  const rows = [
+    [10, 0, 0, 1, -0.5, 0, logit(0.9), Math.log(0.3), Math.log(0.15), Math.log(0.075), 1, 0, 0, 0], // big, 10 m from the photo
+    [0.3, 0.2, -0.1, 0.5, 0.25, -1, logit(0.9), Math.log(0.02), Math.log(0.01), Math.log(0.005), s45, 0, 0, s45], // small, beside it
+    [-1234.5678, 3.25, -0.001, -2, 3, 0, logit(0.05), -9, -8, 7, -s45, 0, 0, -s45], // far and faint; w < 0; too long for SPZ
+  ];
+  const dir = mkdtempSync(join(tmpdir(), 'spz-')), ply = join(dir, 'scene.ply'), out = join(dir, 'scene.spz');
+  writeFileSync(ply, plyOf(rows));
+  // One splat to keep: the biggest is the far one; seen from the photo at the origin, the small one beside it.
+  await splatLod({ ply, out, max: 1 });
+  near([readSpz(readFileSync(out)).splats[0].x], [10], 1e-3, 'without photos: the biggest');
+  await splatLod({ ply, out, max: 1, eyes: [[0, 0, 0]] });
+  near([readSpz(readFileSync(out)).splats[0].x], [0.3], 1e-3, 'with them: the one that looks biggest from where they were taken');
+  // Nearer than `near` counts as `near`: a splat on top of a photo isn't infinitely important.
+  await splatLod({ ply, out, max: 1, eyes: [[0.3, 0.2, -0.1]], near: 50 });
+  near([readSpz(readFileSync(out)).splats[0].x], [10], 1e-3, 'within 50 units of it, all are as near as 50');
+  // What SPZ keeps of each splat: version 2, 24-bit centres to a quarter of a millimetre, the rest a byte each.
+  const r = await splatLod({ ply, out, max: 10 });
+  const spz = readSpz(readFileSync(out));
+  assert.deepEqual([r.kept, spz.count, spz.fractionBits, spz.shDegree, readFileSync(out).subarray(0, 2).toString('hex')], [3, 3, 12, 0, '1f8b'], 'gzipped');
+  spz.splats.forEach((s, i) => {
+    const [x, y, z, r0, g0, b0, op, l0, l1, l2] = rows[i];
+    near([s.x, s.y, s.z], [x, y, z].map(Math.fround), 1 / 8192 + 1e-9, `centre ${i} (the PLY's float, to half a 4096th)`);
+    near(s.scale.map(Math.log), [l0, l1, l2].map((l) => Math.min(5.9375, Math.fround(l))), 1 / 32 + 1e-9, `size ${i} (to half a sixteenth in logs; e^5.94 m at most)`);
+    near(s.rgb, [r0, g0, b0].map((c) => 0.5 + 0.28209479177387814 * c), 0.004, `colour ${i}`);
+    near([s.alpha], [1 / (1 + Math.exp(-op))], 0.5 / 255 + 1e-9, `opacity ${i}`);
+  });
+  near(spz.splats[0].rot, [1, 0, 0, 0], 0.01, 'no turn');
+  near(spz.splats[1].rot, [s45, 0, 0, s45], 0.01, 'a quarter turn about z');
+  near(spz.splats[2].rot, [s45, 0, 0, s45], 0.01, 'the same turn written with w < 0');
+  // Levelled like the .splat copies: a quarter turn about x moves the centre and turns the splat.
+  const R = [1, 0, 0, 0, 0, -1, 0, 1, 0];
+  await splatLod({ ply, out, max: 1, rot: R });
+  const t = readSpz(readFileSync(out)).splats[0];
+  near([t.x, t.y, t.z], [10, 0, 0], 1e-3);
+  near(t.rot, quatOf(R), 0.01, 'its turn with it');
+  rmSync(dir, { recursive: true, force: true });
+  passed++;
+  console.log('  ok club site copies: SPZ (version 2, gzipped), the splats that look biggest from the nearest photo (k-d tree), levelled like the .splat ones');
+})();
+
+await (async () => {
   // Sharing a splat on the club's GitHub Pages site: a lighter copy in app/splats/<name>/, listed in index.json,
   // committed on its own and pushed. Here the repository's "GitHub" is a local bare repository (git's insteadOf).
   const PUB = await import('../station/lib/publish.mjs');
@@ -3054,19 +3118,36 @@ await (async () => {
   }
   assert.equal(share.name, 'hayden-library-concourse-tezt7-east-2026-11-29');
   const meta = JSON.parse(readFileSync(join(root, 'app', 'splats', share.name, 'splat.json'), 'utf8'));
-  assert.deepEqual([meta.title, meta.credit, meta.splats, meta.original, meta.files.full.file, meta.files.light, meta.thumb, meta.walk, meta.view.up], ['Tezt7, Hayden', 'ASU 3D Campus Club', 4, 5, 'scene.splat', undefined, 'thumb.jpg', 'walk.json', [0, 1, 0]], 'a small splat gets no lighter copy; the see-through splat is left out');
-  assert.equal(readFileSync(join(root, 'app', 'splats', share.name, 'scene.splat')).length, 4 * 32);
+  assert.deepEqual([meta.title, meta.credit, meta.splats, meta.original, meta.files.full.file, meta.files.light, meta.thumb, meta.walk, meta.view.up], ['Tezt7, Hayden', 'ASU 3D Campus Club', 4, 5, 'scene.spz', undefined, 'thumb.jpg', 'walk.json', [0, 1, 0]], 'a small splat gets no lighter copy; the see-through splat is left out');
+  const { readSpz } = await import('../station/lib/splatlod.mjs');
+  const spzFile = readFileSync(join(root, 'app', 'splats', share.name, 'scene.spz'));
+  assert.deepEqual([readSpz(spzFile).count, meta.files.full.bytes], [4, spzFile.length], 'an SPZ copy, its size in splat.json (the site checks the download against it)');
   const pubWalk = JSON.parse(readFileSync(join(root, 'app', 'splats', share.name, 'walk.json'), 'utf8'));
   assert.ok(!('key' in pubWalk) && pubWalk.cells === 'AQE=' && pubWalk.eye === 1.6 && JSON.stringify(pubWalk.outline) === '[[[-1,-1],[0.5,-1],[0,0]]]', 'the walk map goes on the site with its scan outline (the barriers), without this PC\'s cache key');
   // The site walks with SplatStation's own code: app/js/walk.js is a copy of station/web/walk.js, and stays one.
   const src = (f) => readFileSync(new URL(f, import.meta.url), 'utf8').replace(/\r\n/g, '\n');
   assert.equal(src('../app/js/walk.js'), src('../station/web/walk.js'), 'app/js/walk.js must stay the same as station/web/walk.js: change both');
+  // The site's viewer reads both: SPZ copies, and the .splat ones shared before December 2026.
+  const viewPage = src('../app/view.html');
+  assert.ok(viewPage.includes('spz ? SplatFileType.SPZ : SplatFileType.SPLAT') && viewPage.includes('/\\.spz$/i.test(pick.file)'), 'app/view.html picks the file type by its extension');
   assert.ok(r.pushed && r.commit, JSON.stringify(r));
   assert.deepEqual(sh(root, 'show', '--name-only', '--format=', 'HEAD').split('\n').sort(),
-    ['scene.splat', 'splat.json', 'thumb.jpg', 'walk.json'].map((f) => `app/splats/${share.name}/${f}`).concat('app/splats/index.json'), 'only the splat went in');
+    ['scene.spz', 'splat.json', 'thumb.jpg', 'walk.json'].map((f) => `app/splats/${share.name}/${f}`).concat('app/splats/index.json'), 'only the splat went in');
   assert.equal(sh(remote, 'rev-parse', 'main'), sh(root, 'rev-parse', 'HEAD'), 'and it is on "GitHub"');
   assert.equal(sh(root, 'diff', '--cached', '--name-only'), 'README.md', 'the work in progress is still staged, not committed');
   assert.deepEqual(PUB.readIndex(root).splats.map((s) => s.name), [share.name]);
+  // Updating a splat shared before SPZ (Dec 2026): the same link, and its old .splat copy goes in the same commit.
+  const oldCopy = `app/splats/${share.name}/scene.splat`;
+  writeFileSync(join(root, oldCopy), Buffer.alloc(64));
+  sh(root, 'add', '--', oldCopy);
+  sh(root, 'commit', '-qm', 'a copy shared before SPZ', '--', oldCopy);
+  sh(root, 'push', '-q', 'origin', 'main');
+  writeFileSync(join(lib, 'info.json'), JSON.stringify({ ...JSON.parse(readFileSync(join(lib, 'info.json'), 'utf8')), published: { name: share.name } }));
+  const update = await PUB.writeShare({ root, folder: lib, title: 'Tezt7, Hayden', credit: 'ASU 3D Campus Club', walk: walkMap });
+  const updated = await PUB.commitAndPush(root, update.files, 'Publish splat: Tezt7');
+  assert.ok(update.name === share.name && updated.pushed, JSON.stringify(updated));
+  assert.deepEqual(sh(root, 'ls-files', '--', `app/splats/${share.name}`).split('\n').map((f) => f.split('/').pop()).sort(), ['scene.spz', 'splat.json', 'thumb.jpg', 'walk.json'], 'the old .splat copy is gone from the repository');
+  assert.ok(!existsSync(join(root, oldCopy)));
   // Publishing would push other unpushed work too: refused, nothing committed.
   sh(root, 'commit', '-qm', 'local work');
   const again = await PUB.writeShare({ root, folder: lib, title: 'Tezt7 again' });
@@ -3097,10 +3178,23 @@ await (async () => {
   sh(root, 'checkout', '-q', 'main');
   sh(root, 'remote', 'set-url', 'origin', 'https://gitlab.com/club/scout.git');
   assert.match((await PUB.repoState(root)).problem, /isn't a GitHub repository/);
-  // The sizes it keeps to (GitHub refuses files over 100 MB; a Pages site is 1 GB at most).
-  assert.ok(PUB.FULL_MAX * 32 < 50 * 1048576 && PUB.SITE_BUDGET < 1024 * 1048576);
+  // The sizes it keeps to (GitHub refuses files over 100 MB and warns over 50; a Pages site is 1 GB at most): an SPZ
+  // copy is 19 bytes a splat before gzip, so under 50 MB even if gzip saved nothing.
+  const { SPZ_ROW } = await import('../station/lib/splatlod.mjs');
+  assert.ok(PUB.FULL_MAX * SPZ_ROW + 16 < 50 * 1048576 && PUB.SITE_BUDGET < 1024 * 1048576);
+  // Where the photos were taken, for picking the splats: the cameras kept beside the splat (levelled: turned back to
+  // the splat's own coordinates), else the job's (walkInputs), never the start view standing in for them.
+  const camsDir = join(top, 'cams');
+  mkdirSync(camsDir);
+  assert.deepEqual(PUB.photoSpots(camsDir), [], 'nothing to go on: the biggest splats, as before');
+  const fromJob = [{ name: 'p1.jpg', C: [1, 2, 3], fwd: [0, 0, 1] }, { name: 'p2.jpg', C: [4, 5, 6], fwd: [0, 0, 1] }];
+  assert.deepEqual(PUB.photoSpots(camsDir, fromJob), [[1, 2, 3], [4, 5, 6]]);
+  assert.deepEqual(PUB.photoSpots(camsDir, [{ name: 'start', C: [0, 1.6, 0], fwd: [0, 0, 1] }]), [], 'the start view is no photo');
+  // Levelled by a quarter turn about x (y ← -z, z ← y): kept as [1, -3, 2] for the splat's [1, 2, 3].
+  writeFileSync(join(camsDir, 'scene.cameras.json'), JSON.stringify({ version: 1, rot: [1, 0, 0, 0, 0, -1, 0, 1, 0], cams: [[1, -3, 2, 0, 0, 1, 0, 1, 0]] }));
+  near(PUB.photoSpots(camsDir, fromJob)[0], [1, 2, 3], 1e-12, 'the kept cameras come first, back in splat coordinates');
   passed++;
-  console.log('  ok sharing a splat: a lighter copy and its walk map on the club site, committed alone and pushed (by the git in its install folder when PATH has none); refused when it would push other work or GitHub moved on');
+  console.log('  ok sharing a splat: an SPZ copy (picked by its photos) and its walk map on the club site, committed alone and pushed (by the git in its install folder when PATH has none), an update dropping a .splat copy shared before; refused when it would push other work or GitHub moved on');
 })();
 
 globalThis.fetch = realFetch;

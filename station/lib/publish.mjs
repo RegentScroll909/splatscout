@@ -1,14 +1,15 @@
 // Sharing a finished splat on the club's GitHub Pages site: a link anyone can open in a browser.
 //
 // SplatStation runs from the SplatScout repository, whose app/ folder GitHub Pages publishes on every push to main.
-// Publishing a splat writes a lighter copy of it into app/splats/<name>/ (a .splat file of the splats that count
-// most, a lighter one for phones, its thumbnail and a little about it), lists it in app/splats/index.json, commits
-// just those files and pushes. app/view.html?s=<name> shows it; app/splats.html lists them all.
+// Publishing a splat writes a lighter copy of it into app/splats/<name>/ (an SPZ file of the splats that look biggest
+// from where its photos were taken, a lighter one for phones, its thumbnail and a little about it), lists it in
+// app/splats/index.json, commits just those files and pushes. app/view.html?s=<name> shows it; app/splats.html lists
+// them all. Splats shared before December 2026 are .splat files of the biggest splats; the site reads both.
 //
 // GitHub's limits decide the sizes: a file over 100 MB can't be pushed at all (50 MB draws a warning), and a Pages
-// site can be 1 GB at most. So a published copy keeps at most FULL_MAX splats (32 bytes each in the .splat format,
-// about 42 MB) and the whole folder is kept under SITE_BUDGET. What's pushed stays in the repository's history even
-// after it's unpublished, so publish the splats worth sharing.
+// site can be 1 GB at most. So a published copy keeps at most FULL_MAX splats (about 16 bytes each in SPZ, 19 at
+// most: about 40 MB, under 50 MB whatever the splat) and the whole folder is kept under SITE_BUDGET. What's pushed
+// stays in the repository's history even after it's unpublished, so publish the splats worth sharing.
 //
 // Publishing never pushes anything else: it refuses when main has other commits not yet on GitHub, or GitHub has
 // commits this PC doesn't, or the repository isn't on main.
@@ -16,12 +17,15 @@
 import { existsSync, mkdirSync, readFileSync, writeFileSync, renameSync, rmSync, statSync, readdirSync, copyFileSync } from 'node:fs';
 import { join, relative } from 'node:path';
 import { execFile } from 'node:child_process';
-import { splatLod, ROW } from './splatlod.mjs';
+import { splatLod } from './splatlod.mjs';
 import { plyVertexCount } from './trainer.mjs';
+import { CAMERAS_FILE } from './placement.mjs';
 
-export const FULL_MAX = 1_300_000; // splats in the published copy (≈ 42 MB)
-export const LIGHT_MAX = 400_000; // splats in the copy phones load first (≈ 13 MB)
+export const FULL_MAX = 2_600_000; // splats in the published copy (≈ 42 MB)
+export const LIGHT_MAX = 800_000; // splats in the copy phones load first (≈ 13 MB)
 export const SITE_BUDGET = 800 * 1048576; // what app/splats may hold (GitHub Pages: 1 GB for the whole site)
+const SPZ_BYTES = 17; // bytes a splat in an SPZ copy, roughly (16.2 for Outside stairs), for the size said beforehand
+const NEAR = 0.5; // m: splats nearer a photo than this count as if they were this far (splatlod.mjs `near`)
 const SPLATS = ['app', 'splats'];
 
 /** The public address of a GitHub repository's Pages site, from its remote URL; null when it isn't on github.com. */
@@ -74,25 +78,43 @@ export function siteUsage(root) {
 export function estimate(ply) {
   const n = plyVertexCount(ply) || 0;
   const full = Math.min(n, FULL_MAX), light = n > LIGHT_MAX * 1.25 ? LIGHT_MAX : 0;
-  return { splats: n, full, light, bytes: (full + light) * ROW };
+  return { splats: n, full, light, bytes: (full + light) * SPZ_BYTES };
 }
 
 /**
- * Write the shareable copy of a library splat into the repository: app/splats/<name>/ with scene.splat (at most
- * FULL_MAX splats), scene.light.splat (LIGHT_MAX, only when that's much smaller), thumb.jpg and splat.json, and its
- * entry in app/splats/index.json. Nothing is committed here.
+ * Where a library splat's photos were taken, in the splat's own coordinates: from the COLMAP cameras kept beside it
+ * (placement.mjs's scene.cameras.json, levelled by its `rot`, so turned back here), else from `cams` (walkmap.mjs
+ * walkInputs: the job's own model, while the job is kept). Empty when neither has any: then the shared copy keeps the
+ * biggest splats, as copies did before.
+ */
+export function photoSpots(folder, cams = null) {
+  try {
+    const c = JSON.parse(readFileSync(join(folder, CAMERAS_FILE), 'utf8'));
+    if (Array.isArray(c.cams) && c.cams.length) {
+      const R = Array.isArray(c.rot) && c.rot.length === 9 ? c.rot : [1, 0, 0, 0, 1, 0, 0, 0, 1];
+      // levelled = R · splat, so splat = Rᵀ · levelled
+      return c.cams.map(([x, y, z]) => [R[0] * x + R[3] * y + R[6] * z, R[1] * x + R[4] * y + R[7] * z, R[2] * x + R[5] * y + R[8] * z]);
+    }
+  } catch {}
+  // walkInputs stands in the start view for the photos when it has none: that's one spot, not where they were.
+  return (cams || []).filter((c) => c && c.name !== 'start' && Array.isArray(c.C)).map((c) => c.C.slice(0, 3));
+}
+
+/**
+ * Write the shareable copy of a library splat into the repository: app/splats/<name>/ with scene.spz (at most
+ * FULL_MAX splats), scene.light.spz (LIGHT_MAX, only when that's much smaller), thumb.jpg, walk.json and splat.json,
+ * and its entry in app/splats/index.json. Nothing is committed here.
  * @param {object} o
  * @param {string} o.root the repository
- * @param {string} o.folder the splat's library folder (scene.ply, info.json, thumb.jpg)
+ * @param {string} o.folder the splat's library folder (scene.ply, info.json, thumb.jpg, scene.cameras.json)
  * @param {string} [o.title] what the link's page is called
  * @param {string} [o.credit] who to credit (shown under the title)
+ * @param {object|null} [o.walk] its walk map (walkmap.mjs's walkMapFor), published as walk.json for walk mode on the
+ *   site; without one the splat can't be walked there. Its scale (metres a unit) also says how near 0.5 m is.
+ * @param {object[]|null} [o.cams] its photos (walkmap.mjs walkInputs's cams), when the folder has no cameras kept
  * @returns {Promise<{name: string, files: string[], bytes: number, entry: object}>} files relative to the repository
  */
-/**
- * Write a library splat's shareable copy into app/splats/<name>/ and list it. `walk`: its walk map (walkmap.mjs's
- * walkMapFor), published as walk.json for walk mode on the site; without one the splat can't be walked there.
- */
-export async function writeShare({ root, folder, title, credit = '', walk = null }) {
+export async function writeShare({ root, folder, title, credit = '', walk = null, cams = null }) {
   const info = JSON.parse(readFileSync(join(folder, 'info.json'), 'utf8'));
   const index = readIndex(root);
   const name = info.published && info.published.name && index.splats.some((s) => s.name === info.published.name)
@@ -103,9 +125,11 @@ export async function writeShare({ root, folder, title, credit = '', walk = null
   mkdirSync(dir, { recursive: true });
   const ply = join(folder, 'scene.ply');
   const est = estimate(ply);
-  const full = await splatLod({ ply, out: join(dir, 'scene.splat'), max: FULL_MAX });
+  // The splats that look biggest from where its photos were taken (walk.scale: metres a unit, 1 for AR captures).
+  const eyes = photoSpots(folder, cams), near = NEAR / (walk && walk.scale > 0 ? walk.scale : 1);
+  const full = await splatLod({ ply, out: join(dir, 'scene.spz'), max: FULL_MAX, eyes, near });
   let light = null;
-  if (est.light) light = await splatLod({ ply, out: join(dir, 'scene.light.splat'), max: LIGHT_MAX });
+  if (est.light) light = await splatLod({ ply, out: join(dir, 'scene.light.spz'), max: LIGHT_MAX, eyes, near });
   if (existsSync(join(folder, 'thumb.jpg'))) copyFileSync(join(folder, 'thumb.jpg'), join(dir, 'thumb.jpg'));
   // Where the floor is and what's in the way, a few kB (the cache key is this PC's business, so it stays here).
   if (walk && walk.cells) {
@@ -118,7 +142,7 @@ export async function writeShare({ root, folder, title, credit = '', walk = null
     credit: String(credit || '').trim().slice(0, 120), building: info.building || '', room: info.room || '',
     level: info.level || '', captured: info.created || null, published: new Date().toISOString(),
     photos: info.photos || null, splats: full.kept, original: full.count,
-    files: { full: { file: 'scene.splat', splats: full.kept, bytes: size('scene.splat') }, ...(light ? { light: { file: 'scene.light.splat', splats: light.kept, bytes: size('scene.light.splat') } } : {}) },
+    files: { full: { file: 'scene.spz', splats: full.kept, bytes: size('scene.spz') }, ...(light ? { light: { file: 'scene.light.spz', splats: light.kept, bytes: size('scene.light.spz') } } : {}) },
     thumb: existsSync(join(dir, 'thumb.jpg')) ? 'thumb.jpg' : null,
     walk: existsSync(join(dir, 'walk.json')) ? 'walk.json' : null, // walk mode (app/js/walk.js reads it)
     view: info.view || null, // start camera: position, lookAt, up (the splat's own coordinates)

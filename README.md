@@ -489,10 +489,15 @@ folder (`station/lib/archive.mjs`).
 **Share a splat (a link anyone can open).** In the viewer, **⤴ Share** puts a finished splat on the club's GitHub
 Pages site: `https://regentscroll909.github.io/splatscout/view.html?s=<name>` opens it in any browser, phones
 included, and `splats.html` lists everything shared. Give it a title and, if you like, a credit, then **Publish**.
-SplatStation makes a lighter copy in `app/splats/<name>/` (the 1.3 million splats that count most, as a `.splat`
-file of about 42 MB at most; for a splat over half a million splats, a 400,000-splat copy that phones load first,
-about 13 MB; its thumbnail; its walk map, `walk.json`, a few kB; `splat.json` with the title and start view), lists
-it in `app/splats/index.json`, commits just those files and pushes `main`; GitHub puts it live a minute or two later.
+SplatStation makes a lighter copy in `app/splats/<name>/` (up to 2.6 million splats, as an SPZ file of about 40 MB,
+never over 50; for a splat of over a million splats, an 800,000-splat copy that phones load first, about 13 MB; its
+thumbnail; its walk map, `walk.json`, a few kB; `splat.json` with the title and start view), lists it in
+`app/splats/index.json`, commits just those files and pushes `main`; GitHub puts it live a minute or two later. The
+copy keeps the splats that look biggest from where the photos were taken (from the cameras kept beside the splat, or
+the job's), not the biggest ones: those are mostly blurry background, and with the biggest 1.3 million, Outside
+stairs lost the lettering on its sign and bins. SPZ is Niantic's compressed format, which Spark reads: about 16 bytes
+a splat against `.splat`'s 32, so twice as many fit (`station/lib/splatlod.mjs`). Splats shared before December 2026
+stay `.splat` copies of the biggest splats until they're updated; the site reads both.
 **Update** replaces the copy under the same link (after a new crop, say); **Unpublish** takes it off the site. On the
 site, **🚶 Walk** works as it does in SplatStation's viewer: W A S D and the mouse, or on a phone the left thumb to
 walk and the right to look; jump, ghost mode (G), barriers on the scan outline (B or 🚧) and the map you can tap to go somewhere. It's the same walk map and
@@ -504,12 +509,13 @@ first that they show no people, screens or papers. It won't push anything but th
 has other commits not on GitHub, or GitHub has commits this PC doesn't, or the folder isn't on `main`
 (`station/lib/publish.mjs`). It pushes with this PC's git and its saved GitHub sign-in, running the git in
 `C:\Program Files\Git` when the PATH SplatStation was started with has none: on the club PC, programs started from
-the desktop get a PATH without Git's folder, and the first try said "git isn't installed". Shared copies have no view-dependent colour (the `.splat` format keeps one colour per
-splat), so shiny surfaces look a little flatter than in SplatStation's viewer. The viewer page (`app/view.html`) draws
+the desktop get a PATH without Git's folder, and the first try said "git isn't installed". Shared copies have no view-dependent colour (one colour per splat: SPZ could hold
+it, but all of it would take a 2.6 million-splat copy past GitHub's 50 MB warning), so shiny surfaces look a little
+flatter than in SplatStation's viewer. The viewer page (`app/view.html`) draws
 with Spark as SplatStation's viewer does (see "How the splats are drawn"); the app's offline cache leaves the splats
 out. The page downloads the splat itself and hands Spark the bytes. It counts the percentage against the size in
 `splat.json`, because GitHub Pages sends `.splat` files gzipped with the compressed size as their length, and it
-checks that the file came whole. (The renderer before Spark sized its buffer from that length and failed on the first
+checks that the file came whole (an SPZ copy is exactly that size, a `.splat` one a whole number of 32-byte splats). (The renderer before Spark sized its buffer from that length and failed on the first
 shared splat with "Could not load file".)
 
 **Measure quality (optional).** Everything else said about a splat's quality is a guess from its photos and its
@@ -612,7 +618,7 @@ log says how much of each part was joined.
 ## 4. What was tested, and what still needs your Pixel
 
 Tested on this PC:
-- **Core checks**: `npm run check` (81 checks): sensor/screen orientation maths, projection, angular
+- **Core checks**: `npm run check` (87 checks): sensor/screen orientation maths, projection, angular
   velocity, sharpness and texture detection, image-motion tracking, coverage counting, free-space carving of
   depth noise, the flying-pixel depth filter, scan bounds, guide paths and pass completion, never sending you
   backwards, completing and skipping spots, re-alignment (any heading, rejecting look-alike rooms and plain
@@ -651,8 +657,9 @@ Tested on this PC:
   the last run's snapshots, a silent run said and ended, COLMAP's matcher sent on after it stops by chance, the
   camera solve kept for the next run of the same capture and settings only, a job list that survives a stop
   mid-write, and the PC held awake while there's work), an AR-pose solve whose laps came apart found from COLMAP's
-  own matches, sharing a splat (a lighter copy committed alone and pushed, by the git in its install folder when
-  PATH has none; refused when it would push other work or GitHub has moved on), and the scan archive (every capture kept by building, as a hard link or a checked copy,
+  own matches, sharing a splat (an SPZ copy of the splats that look biggest from the nearest photo, committed alone
+  and pushed, by the git in its install folder when PATH has none; refused when it would push other work or GitHub
+  has moved on), and the scan archive (every capture kept by building, as a hard link or a checked copy,
   outliving its job, and named on the Club page as this PC's copy of the scan). The club checks run against an in-memory stand-in for Supabase
   (`tools/fake-supabase.mjs`; `tools/fake-supabase-server.mjs` serves it so the phone app and SplatStation can be
   tried together; `--demo` fills it with made-up members and scans to try the Campus and Club pages). The database rules themselves are tested on a real Postgres with `tools/sql-test.mjs`

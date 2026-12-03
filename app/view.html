@@ -102,7 +102,8 @@
     // gzipped with the *compressed* size as its length, so the page counts what arrives itself, against the size
     // splat.json gives, and checks it came whole. (The renderer before Spark sized its buffer from that length and
     // failed: "Could not load file".)
-    async function download(path, onBytes) {
+    // whole(n): whether n bytes are all of the file
+    async function download(path, onBytes, whole) {
       const r = await fetch(path);
       if (!r.ok) throw new Error(`the site answered ${r.status}`);
       const parts = [];
@@ -117,7 +118,7 @@
         }
       } else parts.push(await r.arrayBuffer());
       const bytes = new Uint8Array(await new Blob(parts).arrayBuffer());
-      if (!bytes.length || bytes.length % 32) throw new Error('the download was cut short'); // 32 bytes a splat
+      if (!bytes.length || !whole(bytes.length)) throw new Error('the download was cut short');
       return bytes;
     }
 
@@ -204,11 +205,13 @@
       start = v;
       up = v.up || [0, -1, 0];
       $('msg').textContent = `Loading ${mb(pick.bytes)}…`;
+      // SPZ (compressed, about 16 bytes a splat) since December 2026; .splat (32 bytes a splat) before.
+      const spz = /\.spz$/i.test(pick.file);
       let data;
       try {
         data = await download(base + pick.file + fresh, (got) => {
           $('msg').textContent = `Loading ${mb(pick.bytes)}… ${Math.min(99, Math.floor((got / pick.bytes) * 100))}%`;
-        });
+        }, (n) => (spz ? n === pick.bytes : n % 32 === 0));
       } catch (e) {
         return fail(`The splat couldn't be downloaded (${e && e.message ? e.message : e}). Check the connection and reload the page.`, false);
       }
@@ -221,7 +224,7 @@
       orbit.target.fromArray(v.lookAt);
       orbit.update();
       // extSplats: full-precision positions (half floats are millimetres off a few metres from the origin).
-      const next = new SplatMesh({ fileBytes: data, fileType: SplatFileType.SPLAT, extSplats: true });
+      const next = new SplatMesh({ fileBytes: data, fileType: spz ? SplatFileType.SPZ : SplatFileType.SPLAT, extSplats: true });
       try {
         await next.initialized;
       } catch (e) {
