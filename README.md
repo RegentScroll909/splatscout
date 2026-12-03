@@ -495,7 +495,7 @@ about 13 MB; its thumbnail; its walk map, `walk.json`, a few kB; `splat.json` wi
 it in `app/splats/index.json`, commits just those files and pushes `main`; GitHub puts it live a minute or two later.
 **Update** replaces the copy under the same link (after a new crop, say); **Unpublish** takes it off the site. On the
 site, **🚶 Walk** works as it does in SplatStation's viewer: W A S D and the mouse, or on a phone the left thumb to
-walk and the right to look; jump, ghost mode (G) and the map you can tap to go somewhere. It's the same walk map and
+walk and the right to look; jump, ghost mode (G), barriers (B or 🚧) and the map you can tap to go somewhere. It's the same walk map and
 the same code (`app/js/walk.js` is a copy of `station/web/walk.js`; the self-checks keep the two identical). The panel says how much the site
 holds. GitHub's limits set the sizes: a file can't be over 100 MB (50 MB draws a warning) and a Pages site can be 1 GB,
 so SplatStation keeps the shared splats under 800 MB, about 15 big ones. Everything pushed stays in the repository's
@@ -554,8 +554,10 @@ Standard on the same photos, so a Quick splat often lands a band lower: the meas
 **Walk through it.** In the viewer, press **🚶 Walk** to explore the splat in first person, at the height the phone
 was held. Use W A S D (or ↑ ↓, with ← → to turn), click the scene and move the mouse to look around, hold Shift to
 hurry, Space to jump, press G for ghost mode (fly through walls; G again lands you on the floor) and M to hide the
-mini-map; click the mini-map to go somewhere. On a phone or tablet the left thumb walks, the right thumb looks and
-the ⤒ button jumps. Walls,
+mini-map; click the mini-map to go somewhere. Press B (or **🚧 Barriers**) to see where walking stops: a low,
+see-through orange wall along the edge of the floor your body can reach, so the end of the scan area or a gap too
+narrow to squeeze through shows before you bump into it (B again hides it; the viewer remembers which you chose).
+On a phone or tablet the left thumb walks, the right thumb looks and the ⤒ button jumps. Walls,
 furniture and the edge of the scanned floor stop you, and you slide along them instead of sticking. SplatStation
 works this out from the splat itself: it finds the floor below where the phone went, treats solid splats between
 knee and head height as walls and furniture, and keeps you where it saw floor and inside the scan area. Plain
@@ -620,7 +622,8 @@ Tested on this PC:
   simulated loss exports two parts, and SplatStation's pairs, part fit, look-alike rejection and outline move put
   them back together), plain-wall warnings and angled views of long walls, scoring, COLMAP/transforms export, ZIP validity,
   splat cropping (big background splats kept, a crop changed and undone without losing anything), and walk mode (floor, walls, a plain wall of big flat splats, a table, a doorway, floor holes,
-  floaters, sliding along walls, an upside-down splat of unknown size, COLMAP text and binary camera files), and the
+  floaters, sliding along walls, barriers where walking stops, an upside-down splat of unknown size, COLMAP text and
+  binary camera files), and the
   360° camera rig (each cut view turned the way ffmpeg cuts it), and merging phones (pairs within and across
   captures; each phone's scan area moved into the main phone's coordinates), and the club (GPS picking a
   building only when sure, typed names matched to the ASU list, housing and health off limits; joining with an

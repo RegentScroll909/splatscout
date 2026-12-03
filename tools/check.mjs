@@ -1095,6 +1095,56 @@ test('walk map: an upside-down splat at an unknown scale comes out the same', ()
   near(back, [1, 2, 3], 1e-5, 'walk frame round trip');
 });
 
+const { reachable, barrierWalls, distanceField } = await import('../station/web/walk.js');
+test('walk barriers: a see-through wall where walking stops, closing gaps too narrow to walk and leaving out specks', () => {
+  // A 2 m room with a post in it, a 30 cm corridor (narrower than the body) and a 60 cm one off it, and a speck of
+  // floor on its own.
+  const W = 40, H = 30, cell = 0.1, cells = new Uint8Array(W * H);
+  const fill = (i0, i1, j0, j1, v) => { for (let j = j0; j < j1; j++) for (let i = i0; i < i1; i++) cells[j * W + i] = v; };
+  fill(2, 22, 2, 22, FLOOR);
+  fill(22, 35, 10, 13, FLOOR);
+  fill(22, 35, 15, 21, FLOOR);
+  fill(36, 38, 2, 4, FLOOR);
+  cells[12 * W + 12] = BLOCK;
+  const map = { W, H, cell, x0: 0, z0: 0, floorY: 0, rot: [1, 0, 0, 0, 1, 0, 0, 0, 1], scale: 1, cells, dist: distanceField(cells, W, H, cell) };
+  const reach = reachable(map), at = (i, j) => reach[j * W + i];
+  assert.ok(at(2, 2) && at(21, 21) && at(11, 12) && at(13, 12) && !at(12, 12), 'the whole room, into its corners and up to the post');
+  assert.ok(at(22, 11) && !at(24, 11) && !at(30, 11), 'the 30 cm corridor is closed off at its mouth');
+  assert.ok(at(30, 15) && at(34, 20), 'the 60 cm corridor, all of it');
+  assert.ok(!at(36, 2), 'no speck of floor too small to stand on');
+  const { position, rise } = barrierWalls(map);
+  assert.ok(position.length && position.length === rise.length * 3 && position.length % 18 === 0, 'two triangles a side');
+  const pts = [];
+  for (let v = 0; v < rise.length; v++) {
+    const [x, y, z] = position.subarray(v * 3, v * 3 + 3);
+    assert.ok(Math.abs(y - rise[v]) < 1e-6 && (rise[v] === 0 || rise[v] === 1), 'from the floor to 1 m up');
+    pts.push([x, z]);
+  }
+  const where = (f) => pts.filter(([x, z]) => f(x, z)).length;
+  assert.equal(where((x, z) => Math.hypot(x - 1.25, z - 1.25) < 0.051), 24, 'a ring round the post (four sides)');
+  assert.equal(where((x, z) => x > 2.35 && z > 1.0 && z < 1.3), 0, 'nothing down the narrow corridor');
+  assert.ok(where((x, z) => Math.abs(x - 3.5) < 0.01 && z > 1.5 && z < 2.1) > 0, 'across the end of the wide corridor');
+  assert.equal(where((x) => x > 3.55), 0, 'none round the speck');
+  // On the scanned rooms: across neither the doorway nor open floor, round the table; and an upside-down splat at
+  // an unknown scale gets them right way up, 1 m tall in its own metres.
+  const room = barrierWalls(walkMap), ends = [];
+  for (let v = 0; v < room.rise.length; v++) ends.push(toWalk(walkMap, room.position.subarray(v * 3, v * 3 + 3)));
+  assert.equal(ends.filter(([x, , z]) => x > 2.8 && x < 3.2 && z > 1.8 && z < 2.2).length, 0, 'the doorway stays open');
+  assert.equal(ends.filter(([x, , z]) => x > 1.2 && x < 2.6 && z > 1.0 && z < 3.0).length, 0, 'open floor has none');
+  assert.ok(ends.some(([x, , z]) => x > 4.1 && x < 4.9 && Math.abs(z - 1.35) < 0.1), 'along the table');
+  const flipped = barrierWalls(flippedMap);
+  for (let v = 0; v < flipped.rise.length; v += 97) {
+    const p = toWalk(flippedMap, flipped.position.subarray(v * 3, v * 3 + 3));
+    assert.ok(Math.abs(p[1] - (flippedMap.floorY + flipped.rise[v])) < 1e-3, 'upside down: from the floor up');
+  }
+  // Both viewers have the switch (🚧 Barriers, or B).
+  const src = (f) => readFileSync(new URL(f, import.meta.url), 'utf8');
+  for (const name of ['station/web/viewer.html', 'app/view.html']) {
+    const page = src('../' + name);
+    assert.ok(page.includes('id="barriers"') && page.includes("e.code === 'KeyB'") && page.includes('barrierWalls(walk.map)'), `${name}: the Barriers switch`);
+  }
+});
+
 test('splat pages draw with Spark, set up for Brush\'s splats (gaussian-splats-3d drew them smeared)', () => {
   const src = (f) => readFileSync(new URL(f, import.meta.url), 'utf8');
   const pages = {

@@ -40,6 +40,8 @@
     body.walking #help { max-width: calc(100vw - 290px); }
     #dot { position: fixed; left: 50%; top: 50%; width: 5px; height: 5px; margin: -2.5px; border-radius: 50%; background: rgba(255, 255, 255, .75); box-shadow: 0 0 0 1px rgba(0, 0, 0, .5); display: none; pointer-events: none; z-index: 9; }
     body.walking #dot { display: block; }
+    #barriers { display: none; }
+    body.walking #barriers { display: inline-block; }
     #stick { position: fixed; width: 110px; height: 110px; margin: -55px 0 0 -55px; border-radius: 50%; border: 2px solid rgba(255, 255, 255, .4); background: rgba(0, 0, 0, .2); display: none; pointer-events: none; z-index: 9; }
     #knob { position: absolute; left: 50%; top: 50%; width: 46px; height: 46px; margin: -23px 0 0 -23px; border-radius: 50%; background: rgba(255, 255, 255, .4); }
     #jump { position: fixed; right: 16px; top: 50%; width: 60px; height: 60px; margin-top: -30px; padding: 0; font-size: 24px; background: rgba(17, 19, 21, .6); border-color: rgba(255, 255, 255, .4); display: none; z-index: 10; touch-action: none; }
@@ -66,6 +68,7 @@
     <div id="t"><span id="title">Loading…</span><span id="sub"></span></div>
     <button id="home" title="Back to where the scan started" hidden>⌂ Start<span class="long"> view</span></button>
     <button id="walk" title="Walk through the splat at eye height; walls and furniture stop you" hidden>🚶 Walk</button>
+    <button id="barriers" title="Show where walking stops: a see-through orange wall at the edge of the floor you can reach (B)">🚧<span class="long"> Barriers</span></button>
     <button id="detail" hidden></button>
     <a class="b" href="splats.html" title="Every splat the club has shared">All splats</a>
   </header>
@@ -81,7 +84,7 @@
     import * as THREE from 'three';
     import { OrbitControls } from 'three/addons/controls/OrbitControls.js';
     import { SparkRenderer, SplatMesh, SplatFileType } from '@sparkjsdev/spark';
-    import { decodeMap, Walker, toScene, toWalk, FLOOR, BLOCK } from './js/walk.js';
+    import { decodeMap, Walker, toScene, toWalk, barrierWalls, FLOOR, BLOCK } from './js/walk.js';
 
     const $ = (id) => document.getElementById(id);
     const q = new URLSearchParams(location.search);
@@ -124,7 +127,7 @@
       orbit: $('help').textContent,
       walk: touchFirst
         ? 'Left thumb walks · right thumb looks · ⤒ jumps · tap the map to go there'
-        : 'W A S D to walk · Space jump · click, then move the mouse to look (Esc frees it) · ← → turn · Shift hurry · G ghost · M map',
+        : 'W A S D to walk · Space jump · click, then move the mouse to look (Esc frees it) · ← → turn · Shift hurry · G ghost · M map · B barriers',
       ghost: touchFirst ? 'Ghost: no walls · walk to fly where you look · hold ⤒ to rise' : 'Ghost: fly through walls · Space/E up · C/Q down · G to land',
     };
     const WALK_SPEED = 1.4, RUN_SPEED = 3, LOOK = 0.0025, TOUCH_LOOK = 0.005;
@@ -291,6 +294,7 @@
       toast(m.floorGuessed ? 'Walking. The floor was hard to find in this splat, so heights may be off.'
         : touchFirst ? HELP.walk : 'Walking. Click the scene to look around with the mouse.', touchFirst ? 6000 : 3500);
       $('walk').blur();
+      showBarriers();
     }
 
     function leaveWalk() {
@@ -312,6 +316,7 @@
       $('walk').classList.remove('on');
       label($('walk'), '🚶 Walk');
       $('help').textContent = HELP.orbit;
+      showBarriers();
     }
 
     function setGhost(on) {
@@ -443,6 +448,62 @@
       if (walk.ghost) walk.y = m.floorY + m.eye;
     });
 
+    // ------------------------------------------------------------------ barriers
+    // Where walking stops (🚧, or B), as in SplatStation's viewer: a low see-through wall along the edge of the floor
+    // your body can reach (js/walk.js barrierWalls), fading upwards and with distance. Splats write no depth, so it
+    // shows through them: drawn after the splat, it would otherwise vanish behind it.
+    const barrier = { on: false, mesh: null, map: null };
+    try {
+      barrier.on = localStorage.getItem('walkBarriers') === '1';
+    } catch {}
+    const barrierLook = new THREE.ShaderMaterial({
+      transparent: true,
+      depthWrite: false,
+      side: THREE.DoubleSide,
+      uniforms: { tint: { value: new THREE.Vector3(1, 0.42, 0.17) }, metres: { value: 1 } }, // the site's orange
+      vertexShader: `attribute float rise; uniform float metres; varying float vRise; varying float vFar;
+        void main() {
+          vec4 p = modelViewMatrix * vec4(position, 1.0);
+          vRise = rise;
+          vFar = length(p.xyz) * metres;
+          gl_Position = projectionMatrix * p;
+        }`,
+      // Strongest at the floor (a firmer line right along it), gone by the top; fainter far away.
+      fragmentShader: `uniform vec3 tint; varying float vRise; varying float vFar;
+        void main() {
+          float a = 0.3 * (1.0 - vRise) * (1.0 - vRise) + (vRise < 0.04 ? 0.4 : 0.0);
+          gl_FragColor = vec4(tint, a * clamp(1.5 - vFar / 10.0, 0.35, 1.0));
+        }`,
+    });
+    function showBarriers() {
+      const show = barrier.on && walk.on;
+      if (show && barrier.map !== walk.map) {
+        if (barrier.mesh) {
+          scene.remove(barrier.mesh);
+          barrier.mesh.geometry.dispose();
+        }
+        const g = barrierWalls(walk.map), geo = new THREE.BufferGeometry();
+        geo.setAttribute('position', new THREE.BufferAttribute(g.position, 3));
+        geo.setAttribute('rise', new THREE.BufferAttribute(g.rise, 1));
+        barrier.mesh = new THREE.Mesh(geo, barrierLook);
+        barrier.mesh.renderOrder = 1; // after the splat
+        barrier.map = walk.map;
+        barrierLook.uniforms.metres.value = walk.map.scale;
+        scene.add(barrier.mesh);
+      }
+      if (barrier.mesh) barrier.mesh.visible = show;
+      $('barriers').classList.toggle('on', barrier.on);
+    }
+    function toggleBarriers() {
+      barrier.on = !barrier.on;
+      try {
+        localStorage.setItem('walkBarriers', barrier.on ? '1' : '0');
+      } catch {}
+      showBarriers();
+      toast(barrier.on ? 'Barriers on: walking stops at the orange walls' : 'Barriers off');
+      $('barriers').blur();
+    }
+
     // ------------------------------------------------------------------ input
     function hookPointer(canvas) {
       canvas.style.touchAction = 'none';
@@ -511,6 +572,7 @@
       if (e.repeat) return;
       if (e.code === 'Space') jump();
       if (e.code === 'KeyG') setGhost(!walk.ghost);
+      if (e.code === 'KeyB') toggleBarriers();
       if (e.code === 'KeyM') {
         mini.classList.toggle('shown');
         drawMini();
@@ -541,6 +603,7 @@
     requestAnimationFrame(frame);
 
     $('walk').onclick = () => (walk.on ? leaveWalk() : enterWalk());
+    $('barriers').onclick = toggleBarriers;
     $('home').onclick = () => {
       if (walk.on) {
         // Back to where the first photo was taken, facing the way it did.

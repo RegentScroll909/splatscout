@@ -177,3 +177,74 @@ export function toWalk(map, p) {
     (R[6] * p[0] + R[7] * p[1] + R[8] * p[2]) * k,
   ];
 }
+
+/**
+ * Where a walker's body can get to (1) or not (0), cell by cell: the floor within its radius of a spot where it can
+ * stand. Gaps narrower than the body and specks of floor too small to stand on are left out, so the edge of this
+ * area is where walking stops.
+ */
+export function reachable(map, radius = WALK.radius) {
+  const { W, H, cell, cells, dist } = map;
+  // Squared distance, in cells, from each cell to the nearest spot the walker's centre can be.
+  const f = new Float64Array(W * H);
+  for (let c = 0; c < W * H; c++) f[c] = cells[c] === FLOOR && dist[c] - cell / 2 >= radius ? 0 : FAR;
+  const n = Math.max(W, H);
+  const d = new Float64Array(n), v = new Int32Array(n), z = new Float64Array(n + 1);
+  for (let j = 0; j < H; j++) edt1d(f, j * W, 1, W, d, v, z);
+  for (let i = 0; i < W; i++) edt1d(f, i, W, H, d, v, z);
+  const r = (radius + cell / 2) / cell, out = new Uint8Array(W * H);
+  for (let c = 0; c < W * H; c++) out[c] = cells[c] === FLOOR && f[c] <= r * r + 1e-6 ? 1 : 0;
+  return out;
+}
+
+// Marching squares: the edge through a square of four cell centres (bits 1, 2, 4, 8 = its corners (i, j), (i+1, j),
+// (i+1, j+1), (i, j+1) inside), as pairs of the square's sides it crosses (0 j side, 1 i+1 side, 2 j+1 side, 3 i
+// side). Diagonal corners (5, 10) stay apart: no body fits between them.
+const SQUARES = [[], [[3, 0]], [[0, 1]], [[3, 1]], [[1, 2]], [[3, 0], [1, 2]], [[0, 2]], [[2, 3]], [[2, 3]], [[0, 2]], [[0, 1], [2, 3]], [[1, 2]], [[1, 3]], [[0, 1]], [[3, 0]], []];
+
+/**
+ * The edge of an area of cells (mask: 1 inside) as line segments in the walk frame, [x1, z1, x2, z2, ...]: along
+ * the cells' sides, with corners cut at 45°. Outside the map counts as outside the area.
+ */
+export function outline(map, mask) {
+  const { W, H, cell, x0, z0 } = map;
+  const at = (i, j) => (i < 0 || j < 0 || i >= W || j >= H ? 0 : mask[j * W + i]);
+  const out = [], h = cell / 2;
+  for (let j = -1; j < H; j++) {
+    for (let i = -1; i < W; i++) {
+      const s = SQUARES[at(i, j) | (at(i + 1, j) << 1) | (at(i + 1, j + 1) << 2) | (at(i, j + 1) << 3)];
+      if (!s.length) continue;
+      const X = x0 + (i + 0.5) * cell, Z = z0 + (j + 0.5) * cell;
+      const P = [X + h, Z, X + cell, Z + h, X + h, Z + cell, X, Z + h];
+      for (const [a, b] of s) out.push(P[2 * a], P[2 * a + 1], P[2 * b], P[2 * b + 1]);
+    }
+  }
+  return new Float32Array(out);
+}
+
+/**
+ * See-through walls where walking stops, for the viewers' Barriers switch: along the edge of the floor the body can
+ * reach (reachable), `height` metres up from the floor. Triangles in splat coordinates (`position`, x y z each),
+ * with `rise` 0 along the floor and 1 along the top, so the page can fade them upwards.
+ */
+export function barrierWalls(map, { height = 1, radius = WALK.radius } = {}) {
+  const seg = outline(map, reachable(map, radius));
+  const n = seg.length / 4, position = new Float32Array(n * 18), rise = new Float32Array(n * 6);
+  const y0 = map.floorY, y1 = map.floorY + height;
+  let o = 0, k = 0;
+  const put = (x, y, z, t) => {
+    position.set(toScene(map, [x, y, z]), o);
+    o += 3;
+    rise[k++] = t;
+  };
+  for (let s = 0; s < seg.length; s += 4) {
+    const ax = seg[s], az = seg[s + 1], bx = seg[s + 2], bz = seg[s + 3];
+    put(ax, y0, az, 0);
+    put(bx, y0, bz, 0);
+    put(bx, y1, bz, 1);
+    put(ax, y0, az, 0);
+    put(bx, y1, bz, 1);
+    put(ax, y1, az, 1);
+  }
+  return { position, rise };
+}
