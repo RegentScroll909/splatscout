@@ -1722,6 +1722,40 @@ await (async () => {
   assert.deepEqual([real(0.014, 0.549), real(0.055, 0.393), real(0.241, 0.644), real(0.356, 0.508), real(0.948, 0.925)], [true, true, false, false, false]);
   passed++;
   console.log('  ok camera solve: laps that came apart (photos minutes apart that see the same things not sharing points) are found');
+
+  // One stretch came apart, the rest held: a real scan ("Shake smart", 1,315 photos) drifted for three minutes of
+  // close-ups, and its poster read twice, yet over the whole capture its far photos shared 0.37 of the near rate,
+  // above the 0.3 cut. Here: 400 photos that all see points 0-89, except 0201-0300, which made a copy of their own.
+  const db2 = join(dir, 'stretch.db');
+  const sq2 = new DatabaseSync(db2);
+  sq2.exec('create table images (image_id integer primary key, name text); create table two_view_geometries (pair_id integer primary key, rows integer, cols integer, data blob)');
+  for (let i = 1; i <= 400; i++) sq2.prepare('insert into images values (?, ?)').run(i, `${String(i).padStart(4, '0')}.jpg`);
+  const pairs2 = [];
+  for (let i = 1; i < 400; i += 10) pairs2.push([i, i + 1]); // taken together
+  for (let i = 1; i + 150 <= 400; i++) pairs2.push([i, i + 150]); // minutes apart
+  for (let i = 1; i + 200 <= 400; i++) pairs2.push([i, i + 200]);
+  for (const [a, b] of pairs2) sq2.prepare('insert into two_view_geometries values (?, ?, 2, ?)').run(a * 2147483647 + b, 100, matches(100));
+  sq2.close();
+  const photos400 = (copy) => Array.from({ length: 400 }, (_, j) => [j + 1, `${String(j + 1).padStart(4, '0')}.jpg`, range((k) => (k < 90 ? (copy(j + 1) ? 1000 + k : k) : -1))]);
+  const split = await matchAgreement(db2, writeModel('stretch', photos400((i) => i > 200 && i <= 300)));
+  assert.equal(split.near, 0.9);
+  assert.equal(split.far, 0.4, '200 of the 450 far pairs are between photos outside the stretch, and share 90%');
+  assert.deepEqual(split.part, { from: '0201.jpg', to: '0300.jpg', far: 0, farPairs: 250 });
+  assert.ok(!lapsApart(split, { partRatio: 0 }), 'over the whole capture it looks fine (0.44 of the near rate)');
+  assert.ok(lapsApart(split), 'but photos 0201-0300 share nothing with photos minutes before or after them: came apart');
+  assert.ok(!lapsApart({ ...split, part: { ...split.part, farPairs: 99 } }), 'a stretch needs 100 far pairs to count');
+  const whole = await matchAgreement(db2, writeModel('stretch-held', photos400(() => false)));
+  assert.equal(whole.far, 0.9);
+  assert.equal(whole.part.far, 0.9);
+  assert.ok(!lapsApart(whole));
+  // The club's real AR-pose solves, whole capture / weakest stretch, as fractions of the near rate (Dec 2026).
+  const realPart = (all, part) => lapsApart({ far: all, near: 1, farPairs: 1000, nearPairs: 1000, part: { from: 'a', to: 'b', far: part, farPairs: 1000 } });
+  // Came apart: Tezt7, Left wing low, Shake smart, Next to stair exit, Outside stairs.
+  assert.deepEqual([realPart(0.03, 0.01), realPart(0.14, 0.02), realPart(0.37, 0.0), realPart(0.34, 0.13), realPart(0.55, 0.09)], [true, true, true, true, true]);
+  // Held: H Wing, C42, Fancy room; Tezt7 and Left wing low solved from their photos instead.
+  assert.deepEqual([realPart(0.88, 0.57), realPart(0.7, 0.6), realPart(0.77, 0.73), realPart(1.03, 0.99), realPart(1.04, 0.93)], [false, false, false, false, false]);
+  passed++;
+  console.log('  ok camera solve: one stretch of a capture that came apart is found, though the whole capture averages fine');
 })();
 
 const { solveKey, saveSolve, savedSolve } = await import('../station/lib/pipeline.mjs');

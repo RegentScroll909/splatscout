@@ -438,6 +438,16 @@ taught SplatStation:
   (36% / 51%), Next to stair exit (24% / 64%) and Snall (56% / 77%) are left as they were.
   The re-solve took 10 minutes on Tezt7's 409 photos, on top of the first solve. The job's messages say when it
   happens and what it found.
+  A solve can also come apart for a few minutes only, which the whole capture's average hides. In "Shake smart"
+  (Dec 2026, 1,315 photos), tracking drifted during three minutes of close-ups. The whole capture still came to
+  0.37 times the rate for photos taken together, but photos 0401–0500 shared almost none of their matches with
+  photos taken minutes before or after them, and the splat showed its poster's text twice. So SplatStation also
+  checks each stretch of 100 photos (starting every 50), and a stretch below 0.25 times that rate is solved again
+  the same way. Weakest stretches of the club's AR-pose solves: Shake smart 0.00, Outside stairs 0.09 and Next to
+  stair exit 0.13 came apart; H Wing 0.57, C42 0.60 and Fancy room 0.73 held. Solved again from its photos (20
+  minutes on this PC's CPU alone), Shake smart placed all 1,315 photos, lined up with the AR positions to 7 cm on
+  average, and its weakest stretch came to 0.98; the poster wall's points, two sheets 2 cm apart before, became one.
+  Every AR-pose solve's figures go into the job's log (`job.log`, "Match agreement").
 - **If the PC itself stops** (it has, during training, right after Windows logged an NVIDIA driver error): the job
   shows as *interrupted* when SplatStation next starts, and a retry starts at training. Its `job.log` has a line
   every 15 s with the GPU's load, memory in use, temperature and power draw, so the log shows what the GPU was
@@ -618,7 +628,7 @@ log says how much of each part was joined.
 ## 4. What was tested, and what still needs your Pixel
 
 Tested on this PC:
-- **Core checks**: `npm run check` (87 checks): sensor/screen orientation maths, projection, angular
+- **Core checks**: `npm run check` (88 checks): sensor/screen orientation maths, projection, angular
   velocity, sharpness and texture detection, image-motion tracking, coverage counting, free-space carving of
   depth noise, the flying-pixel depth filter, scan bounds, guide paths and pass completion, never sending you
   backwards, completing and skipping spots, re-alignment (any heading, rejecting look-alike rooms and plain
@@ -656,11 +666,12 @@ Tested on this PC:
   (training progress read from Brush's own lines, a job processed again showing and returning its own run and not
   the last run's snapshots, a silent run said and ended, COLMAP's matcher sent on after it stops by chance, the
   camera solve kept for the next run of the same capture and settings only, a job list that survives a stop
-  mid-write, and the PC held awake while there's work), an AR-pose solve whose laps came apart found from COLMAP's
-  own matches, sharing a splat (an SPZ copy of the splats that look biggest from the nearest photo, committed alone
-  and pushed, by the git in its install folder when PATH has none; refused when it would push other work or GitHub
-  has moved on), and the scan archive (every capture kept by building, as a hard link or a checked copy,
-  outliving its job, and named on the Club page as this PC's copy of the scan). The club checks run against an in-memory stand-in for Supabase
+  mid-write, and the PC held awake while there's work), an AR-pose solve whose laps, or one stretch of photos, came
+  apart found from COLMAP's own matches, sharing a splat (an SPZ copy of the splats that look biggest from the
+  nearest photo, committed alone and pushed, by the git in its install folder when PATH has none; refused when it
+  would push other work or GitHub has moved on), and the scan archive (every capture kept by building, as a hard link
+  or a checked copy, outliving its job, and named on the Club page as this PC's copy of the scan). The club checks
+  run against an in-memory stand-in for Supabase
   (`tools/fake-supabase.mjs`; `tools/fake-supabase-server.mjs` serves it so the phone app and SplatStation can be
   tried together; `--demo` fills it with made-up members and scans to try the Campus and Club pages). The database rules themselves are tested on a real Postgres with `tools/sql-test.mjs`
   (needs `npm install --no-save @electric-sql/pglite`): who can add what, that points only come from

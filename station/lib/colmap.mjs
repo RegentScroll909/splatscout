@@ -4,7 +4,7 @@
 //  * Unposed: full structure-from-motion with COLMAP's global mapper (fast, GPU).
 // Produces <out>/sparse/0 with PINHOLE cameras plus an images folder, ready for splat training.
 
-import { existsSync, mkdirSync, readdirSync, readFileSync, rmSync, writeFileSync, renameSync, statSync } from 'node:fs';
+import { appendFileSync, existsSync, mkdirSync, readdirSync, readFileSync, rmSync, writeFileSync, renameSync, statSync } from 'node:fs';
 import { join } from 'node:path';
 import { run, capture } from './run.mjs';
 import { quatFromRotation } from '../../app/js/core/math.js';
@@ -322,13 +322,22 @@ export function strayedFromAR(images, frames, { far = 1, few = 50 } = {}) {
  * sits on its own lap's photos to half a pixel) while the splat trained on it ghosts and smears. In a real scan
  * ("Tezt7", 409 photos in four laps) 1.4% of the far pairs' matches were shared (55% near); solved from the
  * photos instead, 95%.
+ * A solve can also come apart for one stretch of a capture only: tracking drifted for a few minutes while the phone
+ * was close to things, the app then put it right, and those minutes made their own copy of what they saw. Averaged
+ * over the whole capture that hides. In "Shake smart" (1,315 photos, Dec 2026) 23% of the far pairs' matches were
+ * shared (62% near), yet photos 0401-0500 shared under 1% with photos taken minutes before or after them, and the
+ * splat showed its poster's text twice. So the capture is also cut into stretches of `part` photos, starting every
+ * half stretch (each photo is in two, so a bad stretch isn't split between two), and the stretch whose far pairs
+ * share least comes back as `part`.
  * @param {string} dbFile the COLMAP database the model was made from
  * @param {string} modelDir a binary model (images.bin); a text one gives null
- * @param {{far?: number, near?: number, minInliers?: number}} [o] photos at least `far` apart in capture order (by
- *   name) count as far, `near` or fewer as near; pairs with fewer verified matches than `minInliers` don't count
- * @returns {Promise<{far: number, near: number, farPairs: number, nearPairs: number}|null>}
+ * @param {{far?: number, near?: number, minInliers?: number, part?: number, partPairs?: number}} [o] photos at least
+ *   `far` apart in capture order (by name) count as far, `near` or fewer as near; pairs with fewer verified matches
+ *   than `minInliers` don't count; a stretch is `part` photos, and counts with at least `partPairs` far pairs
+ * @returns {Promise<{far: number, near: number, farPairs: number, nearPairs: number,
+ *   part: {from: string, to: string, far: number, farPairs: number}|null}|null>}
  */
-export async function matchAgreement(dbFile, modelDir, { far = 60, near = 8, minInliers = 80 } = {}) {
+export async function matchAgreement(dbFile, modelDir, { far = 60, near = 8, minInliers = 80, part = 100, partPairs = 100 } = {}) {
   const bin = join(modelDir, 'images.bin');
   if (!existsSync(bin) || !existsSync(dbFile)) return null;
   // Each photo in the model: which 3-D point each of its features became (-1: none).
@@ -350,14 +359,24 @@ export async function matchAgreement(dbFile, modelDir, { far = 60, near = 8, min
   const { DatabaseSync } = await import('node:sqlite');
   const d = new DatabaseSync(dbFile, { readOnly: true });
   const acc = { far: [0, 0, 0], near: [0, 0, 0] }; // shared matches, matches, pairs
+  // Far pairs by stretch: the index of a stretch's first photo -> shared matches, matches, pairs. Every stretch is a
+  // full `part` photos (the last one ends at the last photo), so a capture's few last photos don't make one alone.
+  const stretches = new Map();
+  let names = [], starts = [];
   try {
-    const order = new Map(d.prepare('select image_id, name from images').all().sort((x, y) => (x.name < y.name ? -1 : x.name > y.name ? 1 : 0)).map((r, i) => [r.image_id, i]));
+    const rows = d.prepare('select image_id, name from images').all().sort((x, y) => (x.name < y.name ? -1 : x.name > y.name ? 1 : 0));
+    names = rows.map((r) => r.name);
+    const step = Math.max(1, Math.floor(part / 2));
+    for (let s = 0; s + part < names.length; s += step) starts.push(s);
+    starts.push(Math.max(0, names.length - part));
+    starts = [...new Set(starts)];
+    const order = new Map(rows.map((r, i) => [r.image_id, i]));
     const MAX = 2147483647n; // COLMAP's pair id: image_id1 * 2147483647 + image_id2
     for (const r of d.prepare('select pair_id, rows, data from two_view_geometries where rows >= ?').iterate(minInliers)) {
       const pid = BigInt(r.pair_id), a = Number(pid / MAX), c = Number(pid % MAX);
       const A = imgs.get(a), C = imgs.get(c);
       if (!A || !C || !r.data) continue;
-      const gap = Math.abs(order.get(a) - order.get(c));
+      const ia = order.get(a), ic = order.get(c), gap = Math.abs(ia - ic);
       const bucket = gap >= far ? acc.far : gap <= near ? acc.near : null;
       if (!bucket) continue;
       const buf = Buffer.from(r.data.buffer, r.data.byteOffset, r.data.byteLength);
@@ -369,22 +388,43 @@ export async function matchAgreement(dbFile, modelDir, { far = 60, near = 8, min
       bucket[0] += shared;
       bucket[1] += r.rows;
       bucket[2]++;
+      if (bucket !== acc.far) continue;
+      // The stretches either photo is in, each counted once.
+      for (const s of starts) {
+        if (!((s <= ia && ia < s + part) || (s <= ic && ic < s + part))) continue;
+        const x = stretches.get(s) || [0, 0, 0];
+        x[0] += shared;
+        x[1] += r.rows;
+        x[2]++;
+        stretches.set(s, x);
+      }
     }
   } finally {
     d.close();
   }
   const f = (x) => (x[1] ? x[0] / x[1] : null);
-  return { far: f(acc.far), near: f(acc.near), farPairs: acc.far[2], nearPairs: acc.near[2] };
+  let weakest = null;
+  for (const [s, x] of stretches) {
+    if (x[2] < partPairs || !x[1]) continue;
+    if (!weakest || x[0] / x[1] < weakest.far) weakest = { from: names[s], to: names[Math.min(s + part, names.length) - 1], far: x[0] / x[1], farPairs: x[2] };
+  }
+  return { far: f(acc.far), near: f(acc.near), farPairs: acc.far[2], nearPairs: acc.near[2], part: weakest };
 }
 
 /**
  * A model whose photos taken far apart don't agree (see matchAgreement): enough such pairs, and their matches
- * shared at under 0.3 times the rate of photos taken together. The club's AR-pose solves (Nov 2026): Tezt7 0.02
- * (its splat ghosted even seen from where its own photos were taken), Left wing low 0.14, Next to stair exit 0.37,
- * C42 0.70; Tezt7 solved from its photos instead: 1.03.
+ * shared at under 0.3 times the rate of photos taken together; or one stretch of 100 photos whose far pairs share
+ * at under 0.25 times that rate. The club's AR-pose solves, whole capture / weakest stretch (Dec 2026):
+ * - came apart: Tezt7 0.03 / 0.01 (its splat ghosted even seen from where its own photos were taken), Left wing
+ *   low 0.14 / 0.02, Shake smart 0.37 / 0.00 (its poster's text twice), Next to stair exit 0.34 / 0.13, Outside
+ *   stairs 0.55 / 0.09;
+ * - held together: H Wing 0.88 / 0.57, C42 0.70 / 0.60, Fancy room 0.77 / 0.73; Tezt7 and Left wing low solved
+ *   from their photos instead: 1.03 / 0.99 and 1.04 / 0.93.
  */
-export function lapsApart(a, { minPairs = 30, ratio = 0.3 } = {}) {
-  return !!(a && a.far != null && a.near && a.farPairs >= minPairs && a.near >= 0.1 && a.far / a.near < ratio);
+export function lapsApart(a, { minPairs = 30, ratio = 0.3, partPairs = 100, partRatio = 0.25 } = {}) {
+  if (!a || a.far == null || !a.near || a.near < 0.1) return false;
+  if (a.farPairs >= minPairs && a.far / a.near < ratio) return true;
+  return !!(a.part && a.part.farPairs >= partPairs && a.part.far / a.near < partRatio);
 }
 
 /** The database's images with their camera, frame and rig ids (Node's built-in SQLite reads it). */
@@ -847,6 +887,14 @@ async function posedReconstruction(p, db, nImages) {
     try {
       agree = await matchAgreement(db, out);
     } catch {}
+    // Into the job's log either way: a solve can look fine on its numbers and still hide this.
+    if (agree && log) {
+      const share = (x) => (x == null ? 'none' : pct(x)), s = agree.part;
+      try {
+        appendFileSync(log, `\nMatch agreement: photos taken minutes apart share ${share(agree.far)} of their matches as one 3-D point (${agree.farPairs} pairs), photos taken together ${share(agree.near)}; ` +
+          `${s ? `weakest stretch ${s.from} to ${s.to}, ${share(s.far)} (${s.farPairs} pairs)` : 'no stretch with enough pairs to judge'}.${lapsApart(agree) ? ' Came apart.' : ''}\n`);
+      } catch {}
+    }
     // Any lens with distortion (photos without an exact lens, each refined) means undistorting the photos for
     // training. A scan's single PINHOLE camera, or club photos that are all AR photos, need nothing.
     return { modelDir: out, stats, mode: 'ar-poses', agree, apart: lapsApart(agree), needsUndistort: lensesOf(p).some((c) => !/PINHOLE/.test(c ? c.model : 'SIMPLE_RADIAL')) };
@@ -915,13 +963,16 @@ async function placeParts(p, db, model, parts, k, moved) {
 const pct = (x) => `${(100 * x).toFixed(x < 0.1 ? 1 : 0)}%`;
 
 /**
- * The AR-pose solve came apart between laps (lapsApart): solve the cameras from the photos alone, and line that
- * up with the AR positions (metres, level floor, the scan outline where it was marked). It's used when it places
- * about as many photos and its far-apart photos agree; otherwise the AR-pose solve stays, said so.
+ * The AR-pose solve came apart, between laps or for one stretch of the capture (lapsApart): solve the cameras from
+ * the photos alone, and line that up with the AR positions (metres, level floor, the scan outline where it was
+ * marked). It's used when it places about as many photos and its far-apart photos agree; otherwise the AR-pose
+ * solve stays, said so.
  */
 async function solveFromPhotos(p, db, nImages, posed) {
-  const { say } = p, a = posed.agree;
-  say(`The AR-pose solve came apart between laps: of the matches between photos taken minutes apart that show the same things, only ${pct(a.far)} became the same 3-D points (${pct(a.near)} for photos taken together). Tracking drifted between laps, so each lap would leave its own copy of the room in the splat (doubled, smeared surfaces). Solving the cameras from the photos instead; this takes about as long again.`);
+  const { say } = p, a = posed.agree, s = a.part, photo = (f) => f.replace(/\.\w+$/, '');
+  const laps = lapsApart(a, { partRatio: 0 });
+  if (laps) say(`The AR-pose solve came apart between laps: of the matches between photos taken minutes apart that show the same things, only ${pct(a.far)} became the same 3-D points (${pct(a.near)} for photos taken together). Tracking drifted between laps, so each lap would leave its own copy of the room in the splat (doubled, smeared surfaces). Solving the cameras from the photos instead; this takes about as long again.`);
+  else say(`The AR-pose solve came apart for one stretch of the scan: photos ${photo(s.from)} to ${photo(s.to)} share only ${pct(s.far)} of their matches with photos taken minutes before or after them that show the same things (${pct(a.near)} for photos taken together). Tracking drifted there for a while, so those minutes would leave their own copy of what they saw in the splat (doubled signs, smeared surfaces). Solving the cameras from the photos instead; this takes about as long again.`);
   let sfm = null;
   try {
     sfm = await unposedReconstruction(p, db, nImages);
@@ -936,10 +987,10 @@ async function solveFromPhotos(p, db, nImages, posed) {
   } catch {}
   const enough = sfm.stats.images >= posed.stats.images * 0.9;
   if (sfm.mode === 'sfm-ar' && enough && again && !lapsApart(again)) {
-    say(`Using the solve from the photos: ${sfm.stats.images} of ${nImages} photos placed, ${pct(again.far)} of the far-apart matches now shared, lined up with the AR positions.`);
+    say(`Using the solve from the photos: ${sfm.stats.images} of ${nImages} photos placed, ${pct(again.far)} of the far-apart matches now shared${again.part ? ` (${pct(again.part.far)} in its weakest stretch)` : ''}, lined up with the AR positions.`);
     return { ...sfm, agree: again, replaced: { mode: posed.mode, agree: a } };
   }
-  say(`Keeping the AR-pose solve: the one from the photos ${sfm.mode !== 'sfm-ar' ? "couldn't be lined up with the AR positions" : !enough ? `placed only ${sfm.stats.images} of ${nImages} photos` : 'came apart too'}. Expect some doubled surfaces in this splat; a capture with more overlap between laps (each starting where the last one did) solves better.`);
+  say(`Keeping the AR-pose solve: the one from the photos ${sfm.mode !== 'sfm-ar' ? "couldn't be lined up with the AR positions" : !enough ? `placed only ${sfm.stats.images} of ${nImages} photos` : 'came apart too'}. ${laps ? 'Expect some doubled surfaces in this splat; a capture with more overlap between laps (each starting where the last one did) solves better.' : `Expect some doubled surfaces in what photos ${photo(s.from)} to ${photo(s.to)} saw.`}`);
   return posed;
 }
 
