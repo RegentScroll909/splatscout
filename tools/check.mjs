@@ -1059,6 +1059,49 @@ test('walk map: measures the floor of the space where the photos were taken', ()
   assert.deepEqual([strayMap.cell, strayMap.W, strayMap.H, strayMap.stats.floorArea], [walkMap.cell, walkMap.W, walkMap.H, both], 'a camera put 5 km away changes nothing');
 });
 
+// A shiny floor (Memorial Union "Shake smart" had its floor put at counter height): it trains as a faint layer with a
+// "mirror room" of splats under it that paint its reflections, so a counter top holds more level surface than the
+// whole floor. A 6 × 4 m room with its floor at y = -1.6 (the phone at 0) and a counter top 0.76 m up along the
+// z = 0 wall; and the same room with an ordinary matte floor.
+function counterRoom(shiny) {
+  const s = [];
+  const add = (x, y, z, a, sc, q = [1, 0, 0, 0]) => s.push({ x, y, z, a, sc, q });
+  const F = -1.6;
+  for (let x = 0.025; x < 6; x += 0.05) for (let z = 0.025; z < 4; z += 0.05) add(x, F, z, shiny ? 0.2 : 0.8, shiny ? [0.015, 0.004, 0.015] : [0.03, 0.004, 0.03]);
+  // The mirror room: bright splats 5–65 cm under the shiny floor, turned every way.
+  for (let i = 0; shiny && i < 3000; i++) {
+    add(Math.random() * 6, F - 0.05 - Math.random() * 0.6, Math.random() * 4, 0.6 + Math.random() * 0.35, [0.045, 0.02, 0.045], [0, 1, 2, 3].map(() => Math.random() - 0.5));
+  }
+  for (let x = 3.625; x < 5.6; x += 0.05) {
+    for (let z = 0.075; z < 0.7; z += 0.05) add(x, F + 0.76, z, 0.95, [0.04, 0.005, 0.04]); // counter top
+    for (let y = F + 0.025; y < F + 0.76; y += 0.05) add(x, y, 0.7, 0.9, [0.03, 0.03, 0.005]); // and its front
+  }
+  return s;
+}
+const counterCams = [[1, 1.3], [2, 1.3], [3, 1.3], [4, 1.1], [4.6, 1.0], [5.2, 1.1], [5, 2.7], [4, 2.8], [3, 2.8], [2, 2.8], [1, 2.7]]
+  .map(([x, z], i) => ({ name: `${String(i + 1).padStart(4, '0')}.jpg`, C: [x, 0, z], fwd: [0, 0, -1] }));
+writeWalkPly(join(walkDir, 'shiny.ply'), counterRoom(true));
+writeWalkPly(join(walkDir, 'matte.ply'), counterRoom(false));
+const shinyMap = await buildWalkMap(join(walkDir, 'shiny.ply'), { cams: counterCams, up: [0, 1, 0], metric: true });
+const matteMap = await buildWalkMap(join(walkDir, 'matte.ply'), { cams: counterCams, up: [0, 1, 0], metric: true });
+const shinyStartOnly = await buildWalkMap(join(walkDir, 'shiny.ply'), { cams: [counterCams[4]], up: [0, 1, 0], metric: true });
+test('walk map: a shiny floor (a faint layer over a mirror room) is the floor, not the brighter counter top above it', () => {
+  const at = (m) => m.floorY.toFixed(3);
+  // The densest layer of level surface is the counter top: that's all a map from the start view alone (its job gone)
+  // has to go by, as too little ground lies under one spot to tell what's under the path.
+  assert.ok(Math.abs(shinyStartOnly.floorY + 0.84) < 0.01, `densest layer: the counter top (${at(shinyStartOnly)})`);
+  // The floor lies under the phone's whole path, the counter top under a corner of it.
+  assert.ok(Math.abs(shinyMap.floorY + 1.6) < 0.02 && !shinyMap.floorGuessed, `shiny floor at ${at(shinyMap)}`);
+  assert.ok(Math.abs(shinyMap.eye - 1.6) < 0.03, `eye height ${shinyMap.eye.toFixed(2)}`);
+  // An ordinary floor is the densest layer: it stays exactly there.
+  assert.ok(Math.abs(matteMap.floorY + 1.6) < 1e-4 && Math.abs(matteMap.eye - 1.6) < 1e-4 && !matteMap.floorGuessed, `matte floor at ${at(matteMap)}`);
+  for (const [name, m] of [['shiny', decodeMap(shinyMap)], ['matte', decodeMap(matteMap)]]) {
+    const w = new Walker(m);
+    assert.equal(w.cellAt(4.6, 0.4), BLOCK, `${name}: the counter blocks`);
+    assert.ok(w.canStand(3, 2) && w.canStand(1, 1.3) && w.canStand(4.6, 1.2), `${name}: the room is floor`);
+  }
+});
+
 test('walker: through the doorway, but not through walls, furniture or off the floor', () => {
   const w = new Walker(walkMap);
   const R = w.radius;

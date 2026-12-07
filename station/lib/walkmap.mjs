@@ -1,6 +1,7 @@
 // Walk maps: where you can walk in a finished splat (the viewer's first-person mode).
 // Reads the Gaussians straight from the .ply, finds the floor (the densest layer below where the
-// phone was held) and sorts every 10 cm of floor into floor, blocked (walls and furniture: solid
+// phone was held, unless it lies under little of the phone's path and another layer under far more
+// of it) and sorts every 10 cm of floor into floor, blocked (walls and furniture: solid
 // splats between knee and head height) or nothing (no floor seen). Plain white walls can be too
 // faint to block on their own, but the scanned floor stops at them, so "nothing" keeps you out too.
 
@@ -10,10 +11,17 @@ import { readHeader } from './crop.mjs';
 import { eachLine } from './colmapmodel.mjs';
 import { NOTHING, FLOOR, BLOCK, encodeCells } from '../web/walk.js';
 
-export const WALKMAP_VERSION = 2;
+// 3: the floor can be the layer under most of the phone's path rather than the densest (shiny floors).
+export const WALKMAP_VERSION = 3;
 
 const MIN_OPACITY = 0.15; // fainter splats are haze, not surfaces
 const MAX_SIGMA = 1.0; // metres; bigger blobs are background fill
+const LEVEL = 0.9; // a splat lies level when its thinnest axis is within ~25° of up
+// The ground under the phone's path: 25 cm squares within 0.5 m of a photo, at least 2 m² of them. A layer covers a
+// square when one of its level splats (within ±4 cm of its height) lies over it.
+const COVER_CELL = 0.25, COVER_RADIUS = 0.5, COVER_SLAB = 0.04, COVER_MIN_AREA = 2;
+// A layer covering at least 20% of that ground, and 3 times what the densest layer covers, is the floor instead.
+const COVER_MIN = 0.2, COVER_RATIO = 3;
 const SOLID = 0.8; // summed opacity that makes a 10 cm voxel solid
 const KNEE = 0.3, HEAD = 1.9; // obstacle band above the floor (anything lower is stepped over)
 const FLOOR_BAND = 0.15; // splats this close to the floor height count as floor
@@ -100,7 +108,7 @@ async function readSplats(plyFile, R) {
       if (!(p in off)) throw new Error(`The splat has no ${p} values`);
     }
     const P = new Float32Array(count * 3), A = new Float32Array(count), S = new Float32Array(count * 3), Q = new Float32Array(count * 4);
-    const L = new Float32Array(count);
+    const L = new Float32Array(count), V = new Uint8Array(count);
     const per = Math.max(1, Math.floor((8 << 20) / stride));
     const chunk = Buffer.alloc(per * stride);
     let n = 0;
@@ -118,7 +126,9 @@ async function readSplats(plyFile, R) {
         A[n] = a;
         for (let k = 0; k < 3; k++) S[n * 3 + k] = Math.exp(chunk.readFloatLE(o + off['scale_' + k]));
         for (let k = 0; k < 4; k++) Q[n * 4 + k] = chunk.readFloatLE(o + off['rot_' + k]);
-        L[n] = levelArea(S, Q, n, R) * a;
+        const up = thinAxisUp(S, Q, n, R);
+        L[n] = levelArea(S, n, up) * a;
+        V[n] = up >= LEVEL ? 1 : 0;
         n++;
       }
       await new Promise((r) => setImmediate(r)); // keep the station responsive on big splats
@@ -126,21 +136,16 @@ async function readSplats(plyFile, R) {
     // A few huge flat splats shouldn't outweigh a whole floor.
     const cap = n ? percentile(L.subarray(0, n), 1, 0, 0.99) : 0;
     for (let i = 0; i < n; i++) L[i] = Math.min(L[i], cap);
-    return { n, P, A, S, Q, L, total: count };
+    return { n, P, A, S, Q, L, V, total: count };
   } finally {
     closeSync(fd);
   }
 }
 
-/**
- * How much level surface a splat stands for: the area of its flat side, times how level that side
- * is (its thinnest axis pointing up) and how flat the splat is. Counting splats instead would let
- * a band of detailed posters outweigh a plain floor, which training covers with fewer, bigger splats.
- */
-function levelArea(S, Q, n, R) {
+/** How upright splat n's thinnest axis is in the walk frame (R): 1 when the splat lies flat, 0 when it stands on edge. */
+function thinAxisUp(S, Q, n, R) {
   const s = [S[n * 3], S[n * 3 + 1], S[n * 3 + 2]];
   const m = s[0] <= s[1] && s[0] <= s[2] ? 0 : s[1] <= s[2] ? 1 : 2; // thinnest axis
-  const [lo, mid, hi] = [...s].sort((a, b) => a - b);
   let w = Q[n * 4], x = Q[n * 4 + 1], y = Q[n * 4 + 2], z = Q[n * 4 + 3];
   const qn = Math.hypot(w, x, y, z) || 1;
   [w, x, y, z] = [w / qn, x / qn, y / qn, z / qn];
@@ -149,7 +154,16 @@ function levelArea(S, Q, n, R) {
     [2 * (x * y - z * w), 1 - 2 * (x * x + z * z), 2 * (y * z + x * w)],
     [2 * (x * z + y * w), 2 * (y * z - x * w), 1 - 2 * (x * x + y * y)],
   ][m]; // column m of the splat's rotation
-  const up = R[3] * col[0] + R[4] * col[1] + R[5] * col[2];
+  return Math.abs(R[3] * col[0] + R[4] * col[1] + R[5] * col[2]);
+}
+
+/**
+ * How much level surface a splat stands for: the area of its flat side, times how level that side
+ * is (`up`, its thinnest axis pointing up) and how flat the splat is. Counting splats instead would let
+ * a band of detailed posters outweigh a plain floor, which training covers with fewer, bigger splats.
+ */
+function levelArea(S, n, up) {
+  const [lo, mid, hi] = [S[n * 3], S[n * 3 + 1], S[n * 3 + 2]].sort((a, b) => a - b);
   return up * up * (1 - lo / mid) * mid * hi;
 }
 
@@ -170,8 +184,11 @@ function densestLayer(sp, lo, hi, bin, near) {
     if (w > bw) [best, bw] = [b, w];
   }
   if (best < 0) return null;
-  // Refine to the weighted mean height around the peak.
-  const c = lo + (best + 0.5) * bin;
+  return { y: layerHeight(sp, lo + (best + 0.5) * bin, bin, near), share: total ? bw / 4 / total : 0, bin: best };
+}
+
+/** A layer's height: the mean height of the level surface within 2.5 bins of c, near the path (c if there's none). */
+function layerHeight(sp, c, bin, near) {
   let sw = 0, sy = 0;
   for (let i = 0; i < sp.n; i++) {
     const y = sp.P[i * 3 + 1];
@@ -179,7 +196,97 @@ function densestLayer(sp, lo, hi, bin, near) {
     sw += sp.L[i];
     sy += sp.L[i] * y;
   }
-  return { y: sw ? sy / sw : c, share: total ? bw / 4 / total : 0 };
+  return sw ? sy / sw : c;
+}
+
+/**
+ * How much of the ground under the phone's path each layer between lo and hi covers (densestLayer's bins): the share
+ * of the squares within COVER_RADIUS of a photo (x–z) that one of its level splats lies over, each splat over a disc
+ * as wide as its narrower side. A floor lies under nearly every step however faint or plain it is; a counter top or a
+ * table, under few. Null when the path covers too little ground to tell (the start view alone, when a job is gone).
+ */
+function groundCover(sp, lo, hi, bin, C) {
+  let x0 = Infinity, x1 = -Infinity, z0 = Infinity, z1 = -Infinity;
+  for (const { C: p } of C) {
+    x0 = Math.min(x0, p[0] - COVER_RADIUS); x1 = Math.max(x1, p[0] + COVER_RADIUS);
+    z0 = Math.min(z0, p[2] - COVER_RADIUS); z1 = Math.max(z1, p[2] + COVER_RADIUS);
+  }
+  let cell = COVER_CELL;
+  while (((x1 - x0) * (z1 - z0)) / (cell * cell) > MAX_CELLS) cell += 0.05;
+  const W = Math.ceil((x1 - x0) / cell), H = Math.ceil((z1 - z0) / cell);
+  // The squares under the path, numbered.
+  const under = new Int32Array(W * H).fill(-1);
+  let m = 0;
+  const r = COVER_RADIUS / cell;
+  for (const { C: p } of C) {
+    const ci = (p[0] - x0) / cell, cj = (p[2] - z0) / cell;
+    for (let j = Math.max(0, Math.floor(cj - r)); j <= Math.min(H - 1, Math.floor(cj + r)); j++) {
+      for (let i = Math.max(0, Math.floor(ci - r)); i <= Math.min(W - 1, Math.floor(ci + r)); i++) {
+        const own = i === Math.floor(ci) && j === Math.floor(cj);
+        if (under[j * W + i] < 0 && (own || (i + 0.5 - ci) ** 2 + (j + 0.5 - cj) ** 2 <= r * r)) under[j * W + i] = m++;
+      }
+    }
+  }
+  if (m * cell * cell < COVER_MIN_AREA) return null;
+  // Which squares each bin's level splats lie over.
+  const nb = Math.max(3, Math.ceil((hi - lo) / bin));
+  const over = new Uint8Array(m * nb);
+  for (let s = 0; s < sp.n; s++) {
+    const y = sp.P[s * 3 + 1];
+    if (!sp.V[s] || y < lo || y >= hi) continue;
+    const s0 = sp.S[s * 3], s1 = sp.S[s * 3 + 1], s2 = sp.S[s * 3 + 2];
+    const big = Math.max(s0, s1, s2), mid = s0 + s1 + s2 - big - Math.min(s0, s1, s2);
+    if (big > MAX_SIGMA) continue;
+    const b = Math.floor((y - lo) / bin), ci = (sp.P[s * 3] - x0) / cell, cj = (sp.P[s * 3 + 2] - z0) / cell, rr = mid / cell;
+    for (let j = Math.max(0, Math.floor(cj - rr)); j <= Math.min(H - 1, Math.floor(cj + rr)); j++) {
+      for (let i = Math.max(0, Math.floor(ci - rr)); i <= Math.min(W - 1, Math.floor(ci + rr)); i++) {
+        const q = under[j * W + i];
+        if (q < 0) continue;
+        if ((i === Math.floor(ci) && j === Math.floor(cj)) || (i + 0.5 - ci) ** 2 + (j + 0.5 - cj) ** 2 <= rr * rr) over[q * nb + b] = 1;
+      }
+    }
+  }
+  // A layer covers a square when a level splat within ±COVER_SLAB of it lies over it.
+  const k = Math.max(1, Math.round(COVER_SLAB / bin));
+  const cover = new Float64Array(nb);
+  for (let q = 0; q < m; q++) {
+    let until = -1; // bins already counted for this square
+    for (let b0 = 0; b0 < nb; b0++) {
+      if (!over[q * nb + b0]) continue;
+      for (let b = Math.max(b0 - k, until + 1, 0); b <= Math.min(b0 + k, nb - 1); b++) cover[b]++;
+      until = b0 + k;
+    }
+  }
+  for (let b = 0; b < nb; b++) cover[b] /= m;
+  return cover;
+}
+
+/**
+ * The floor between lo and hi: the densest layer of level surface, unless that layer lies over little of the ground
+ * under the phone's path (groundCover) and another, more than 10 cm away, lies over at least COVER_RATIO times as
+ * much of it (and COVER_MIN of it at least). A shiny floor trains as a faint layer with a "mirror room" of splats
+ * under it painting its reflections, so a counter top can hold more level surface than the whole floor (Memorial
+ * Union "Shake smart" had its floor at counter height); but the floor is still under nearly every step.
+ * @returns {{y: number, guessed: boolean}|null} `guessed`: too little level surface to tell (densestLayer's share
+ *   under 2%)
+ */
+function floorLayer(sp, lo, hi, bin, near, C) {
+  const fl = densestLayer(sp, lo, hi, bin, near);
+  if (!fl) return null;
+  const cover = groundCover(sp, lo, hi, bin, C);
+  if (cover) {
+    let best = 0;
+    for (let b = 1; b < cover.length; b++) if (cover[b] > cover[best]) best = b;
+    // A thin layer covers the same squares from every bin of its slab: the middle of that run.
+    let b0 = best, b1 = best;
+    while (b0 > 0 && cover[b0 - 1] >= cover[best] * 0.98) b0--;
+    while (b1 < cover.length - 1 && cover[b1 + 1] >= cover[best] * 0.98) b1++;
+    best = (b0 + b1) >> 1;
+    if (cover[best] >= COVER_MIN && cover[best] >= COVER_RATIO * cover[fl.bin] && Math.abs(best - fl.bin) * bin > 0.1) {
+      return { y: layerHeight(sp, lo + (best + 0.5) * bin, bin, near), guessed: false };
+    }
+  }
+  return { y: fl.y, guessed: fl.share < 0.02 };
 }
 
 function percentile(arr, stride, k, p) {
@@ -263,10 +370,10 @@ export async function buildWalkMap(plyFile, { cams = [], up = [0, 1, 0], metric 
     [bx0, bx1, bz0, bz1, camY] = [bx0 * k, bx1 * k, bz0 * k, bz1 * k, camY * k];
   }
 
-  // The floor: densest layer 0.7–2.2 m below the phone, near where it went.
+  // The floor: the densest layer 0.7–2.2 m below the phone, near where it went, or the one under far more of its path.
   const nearPath = (x, z) => x > bx0 - 1 && x < bx1 + 1 && z > bz0 - 1 && z < bz1 + 1;
-  const fl = densestLayer(sp, camY - 2.2, camY - 0.7, 0.02, nearPath);
-  const floorGuessed = !fl || fl.share < 0.02;
+  const fl = floorLayer(sp, camY - 2.2, camY - 0.7, 0.02, nearPath, C);
+  const floorGuessed = !fl || fl.guessed;
   const F = floorGuessed ? camY - 1.5 : fl.y;
 
   // Map area: around the phone's path and the scan outline, but not beyond the splat itself.
