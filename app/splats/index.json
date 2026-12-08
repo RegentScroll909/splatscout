@@ -1,6 +1,17 @@
 {
  "splats": [
   {
+   "name": "memorial-union-shake-smart-2026-12-08",
+   "title": "Memorial Union · Shake smart",
+   "credit": "",
+   "building": "Memorial Union",
+   "room": "Shake smart",
+   "published": "2026-12-08T01:33:06.438Z",
+   "splats": 1336184,
+   "bytes": 34593238,
+   "thumb": "thumb.jpg"
+  },
+  {
    "name": "hayden-library-concourse-outside-stairs-2026-12-03",
    "title": "Hayden Library Concourse · Outside stairs",
    "credit": "",

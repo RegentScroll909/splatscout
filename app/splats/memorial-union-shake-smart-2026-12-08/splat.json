@@ -1,0 +1,49 @@
+{
+ "name": "memorial-union-shake-smart-2026-12-08",
+ "title": "Memorial Union · Shake smart",
+ "credit": "",
+ "building": "Memorial Union",
+ "room": "Shake smart",
+ "level": "-1",
+ "captured": "2026-12-08T00:54:28.447Z",
+ "published": "2026-12-08T01:33:06.438Z",
+ "photos": 1315,
+ "splats": 1336184,
+ "original": 1516882,
+ "files": {
+  "full": {
+   "file": "scene.spz",
+   "splats": 1336184,
+   "bytes": 21622883
+  },
+  "light": {
+   "file": "scene.light.spz",
+   "splats": 798703,
+   "bytes": 12935296
+  }
+ },
+ "thumb": "thumb.jpg",
+ "walk": "walk.json",
+ "view": {
+  "position": [
+   -1.249,
+   0.156,
+   1.342
+  ],
+  "lookAt": [
+   -2.589,
+   -0.49,
+   1.149
+  ],
+  "up": [
+   -0.023,
+   0.999,
+   -0.047
+  ],
+  "center": [
+   -0.117,
+   0.13,
+   -0.054
+  ]
+ }
+}
