@@ -1845,6 +1845,30 @@ await (async () => {
   console.log('  ok camera solve: kept for the next run of the same capture and settings, and only then');
 })();
 
+const { keptShare } = await import('../station/lib/pipeline.mjs');
+(() => {
+  // A shared splat processed again stays shared under the same link: the new info.json keeps Share's note.
+  // (Outside stairs lost its note this way, and Share would have put a second copy on the site.)
+  const dir = mkdtempSync(join(tmpdir(), 'share-'));
+  assert.equal(keptShare(dir), null, 'no info.json yet: not shared');
+  const note = { name: 'hayden-library-concourse-outside-stairs-2026-12-03', at: '2026-12-03T19:48:03.562Z', commit: '6e1d6a7', pushed: true, bytes: 55057310 };
+  writeFileSync(join(dir, 'info.json'), JSON.stringify({ building: 'Hayden Library Concourse', room: 'Outside stairs', published: note }, null, 2));
+  assert.deepEqual(keptShare(dir), note, 'the note comes back as Share left it');
+  writeFileSync(join(dir, 'info.json'), JSON.stringify({ building: 'Hayden Library Concourse', room: 'Outside stairs' }));
+  assert.equal(keptShare(dir), null, 'never shared');
+  writeFileSync(join(dir, 'info.json'), JSON.stringify({ published: { at: '2026-12-03T19:48:03.562Z' } }));
+  assert.equal(keptShare(dir), null, 'a note without a name is no share');
+  writeFileSync(join(dir, 'info.json'), '\0'.repeat(300));
+  assert.equal(keptShare(dir), null, 'a spoiled info.json is no share');
+  rmSync(dir, { recursive: true, force: true });
+  // The job reads the note before it writes the new info.json over the old one.
+  const src = readFileSync(new URL('../station/lib/pipeline.mjs', import.meta.url), 'utf8');
+  const read = src.indexOf('keptShare(lib)'), write = src.indexOf("writeFileSync(join(lib, 'info.json')");
+  assert.ok(read > 0 && write > 0 && read < write, 'a processed splat\'s info.json keeps the share note');
+  passed++;
+  console.log('  ok sharing: a splat processed again keeps the link it was shared under');
+})();
+
 const { writeFileAtomic, readList } = await import('../station/lib/files.mjs');
 const { keepAwake, heldAwake } = await import('../station/lib/awake.mjs');
 await (async () => {

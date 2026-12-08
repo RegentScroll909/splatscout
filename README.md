@@ -508,7 +508,8 @@ the job's), not the biggest ones: those are mostly blurry background, and with t
 stairs lost the lettering on its sign and bins. SPZ is Niantic's compressed format, which Spark reads: about 16 bytes
 a splat against `.splat`'s 32, so twice as many fit (`station/lib/splatlod.mjs`). Splats shared before December 2026
 stay `.splat` copies of the biggest splats until they're updated; the site reads both.
-**Update** replaces the copy under the same link (after a new crop, say); **Unpublish** takes it off the site. On the
+**Update** replaces the copy under the same link (after a new crop, say, or after the scan is processed again, which
+keeps its link); **Unpublish** takes it off the site. On the
 site, **🚶 Walk** works as it does in SplatStation's viewer: W A S D and the mouse, or on a phone the left thumb to
 walk and the right to look; jump, ghost mode (G), barriers on the scan outline (B or 🚧) and the map you can tap to go somewhere. It's the same walk map and
 the same code (`app/js/walk.js` is a copy of `station/web/walk.js`; the self-checks keep the two identical). The panel says how much the site

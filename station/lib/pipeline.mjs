@@ -296,6 +296,7 @@ export async function processJob(job, ctx) {
     merged: src.parts ? src.parts.map((p) => ({ name: p.name, photos: p.names.length, ar: !!(p.frames && p.frames.length) })) : undefined,
     scanParts: partsPlaced || undefined, // a scan in parts (tracking was lost): each part's photos and how many were placed
     sizeMB: +(statSync(finalPly).size / 1048576).toFixed(1),
+    published: keptShare(lib) || undefined, // processed again: still the splat shared under that link
   };
   writeFileSync(join(lib, 'info.json'), JSON.stringify(info, null, 2));
   // Map of where you can walk, so the viewer's walk mode opens straight away.
@@ -589,6 +590,22 @@ export function libraryFolder(cfg, job) {
   const d = new Date(job.created);
   const stamp = `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}_${String(d.getHours()).padStart(2, '0')}${String(d.getMinutes()).padStart(2, '0')}`;
   return join(cfg.dirs.library, safe(job.building), safe(job.room), stamp);
+}
+
+/**
+ * Where a library splat is shared on the club site: the `published` note Share left in its info.json, or null.
+ * Processing the scan again writes a new info.json, which keeps this note; without it, Share would put a second
+ * copy on the site under a new link, and Unpublish couldn't find the first.
+ * @param {string} folder the splat's library folder
+ * @returns {{name: string, at?: string, commit?: string, pushed?: boolean, bytes?: number}|null}
+ */
+export function keptShare(folder) {
+  try {
+    const p = JSON.parse(readFileSync(join(folder, 'info.json'), 'utf8')).published;
+    return p && typeof p === 'object' && typeof p.name === 'string' && p.name ? p : null;
+  } catch {
+    return null;
+  }
 }
 
 export function guessNames(file) {
