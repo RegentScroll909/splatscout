@@ -1,6 +1,17 @@
 {
  "splats": [
   {
+   "name": "hayden-library-concourse-outside-stairs-2026-12-03",
+   "title": "Hayden Library Concourse · Outside stairs",
+   "credit": "",
+   "building": "Hayden Library Concourse",
+   "room": "Outside stairs",
+   "published": "2026-12-08T06:55:50.791Z",
+   "splats": 2597825,
+   "bytes": 55234931,
+   "thumb": "thumb.jpg"
+  },
+  {
    "name": "memorial-union-shake-smart-2026-12-08",
    "title": "Memorial Union · Shake smart",
    "credit": "",
@@ -9,17 +20,6 @@
    "published": "2026-12-08T01:33:06.438Z",
    "splats": 1336184,
    "bytes": 34593238,
-   "thumb": "thumb.jpg"
-  },
-  {
-   "name": "hayden-library-concourse-outside-stairs-2026-12-03",
-   "title": "Hayden Library Concourse · Outside stairs",
-   "credit": "",
-   "building": "Hayden Library Concourse",
-   "room": "Outside stairs",
-   "published": "2026-12-03T19:48:03.562Z",
-   "splats": 2591647,
-   "bytes": 55057310,
    "thumb": "thumb.jpg"
   },
   {

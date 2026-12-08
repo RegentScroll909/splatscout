@@ -5,45 +5,45 @@
  "building": "Hayden Library Concourse",
  "room": "Outside stairs",
  "level": "1",
- "captured": "2026-12-03T03:38:16.205Z",
- "published": "2026-12-03T19:48:03.562Z",
+ "captured": "2026-12-08T03:26:11.086Z",
+ "published": "2026-12-08T06:55:50.791Z",
  "photos": 1397,
- "splats": 2591647,
- "original": 4977193,
+ "splats": 2597825,
+ "original": 4923701,
  "files": {
   "full": {
    "file": "scene.spz",
-   "splats": 2591647,
-   "bytes": 42003091
+   "splats": 2597825,
+   "bytes": 42148489
   },
   "light": {
    "file": "scene.light.spz",
-   "splats": 795610,
-   "bytes": 13003275
+   "splats": 796391,
+   "bytes": 13033269
   }
  },
  "thumb": "thumb.jpg",
  "walk": "walk.json",
  "view": {
   "position": [
-   -0.879,
-   0.067,
-   0.268
+   -0.848,
+   -0.014,
+   0.342
   ],
   "lookAt": [
-   -1.88,
-   -0.482,
-   -0.705
+   -1.863,
+   -0.554,
+   -0.621
   ],
   "up": [
-   -0.053,
+   -0.054,
    0.998,
-   -0.044
+   -0.034
   ],
   "center": [
-   0.425,
-   -0.004,
-   -1.541
+   0.445,
+   -0.065,
+   -1.525
   ]
  }
 }
