@@ -10,15 +10,24 @@ building interiors well enough to make **clean Gaussian splats**. While you scan
   skips spots that can't be reached. The last pass sends you to the spots that still need angles, sweeping
   along in one direction at the height you hold the phone, and says it's done at 93% (2.3). A skipped spot
   never comes back.
-- **Survives losing tracking (2.7)**: when tracking is lost and a quick check doesn't line the view up again,
-  tap **Keep scanning (new part)** and carry on at once: no searching while photos wait. A new part starts with
-  a few photos of what you scanned just before (the app shows them and counts to 8), and SplatStation joins the
-  parts from those photos into one splat. Meanwhile the app keeps looking for your earlier scan in the
-  background; when it recognises the place, the earlier coverage, scan area and path come back on screen (for
-  the map on the phone only: the export keeps each part in its own AR coordinates). *Continue in AR* on
-  another day works the same way. The search that holds photos (2.1, 2.2) is still there as **Find my place**
-  and the **Align** tool, and a slow, steady sweep now actually feeds it (it used to wait for views that never
-  came).
+- **Survives losing tracking (2.7, Dec 2026)**: when AR's position jumps, or is gone for a moment, the app carries on
+  right through it. After a longer loss it finds its place by itself: it compares the view with the map and the
+  photos so far, and carries on 1–3 seconds after something you scanned comes into view. It doesn't take the
+  phone's word for where it is, since ARCore often comes back at its last position, however far you've walked.
+  Meanwhile the screen shows the last photos to point the phone back at, asks you to tilt down when only the
+  ceiling is in view, and asks for the floor when nothing else tells how high you hold the phone. Where two spots look
+  the same, it waits for a view that tells them apart. When nothing matches for 12 seconds, a new part of the scan
+  starts by itself; if the place is likely, your map, scan area and arrow stay on screen. A new part starts with a
+  few photos of what you scanned just before (the app shows them and counts to 8), and SplatStation joins the parts
+  from those photos into one splat.
+  The app goes on looking for your earlier scan in the background and lines the map up again when it recognises the
+  place, or you tap *Show me on the map* and say where you are (for the map on the phone only: the export keeps
+  each part in its own AR coordinates). *Continue in AR* on another day works the same way. The search that holds
+  photos (2.1, 2.2) is still there as the **Align** tool.
+- **Notices when AR slides off (Dec 2026)**: every few seconds the view is compared with the map as it was a while ago.
+  An offset that shows clearly, from two views, is taken out, and what was mapped out of place meanwhile moves with it.
+  Across a big room one view can't tell a few decimetres: when it looks a bit out there, or after a loss that ended
+  there, several spots together decide.
 - **Scan bounds (2.0, 2.2)**: only what's inside the outline counts (half a hallway, one end of a lobby), and
   you can tap Skip to leave out spots you can't capture well, like windows and mirrors. SplatStation crops the
   finished splat to the same outline. A rough rectangle is enough: the path keeps clear of the walls the
@@ -30,7 +39,8 @@ building interiors well enough to make **clean Gaussian splats**. While you scan
 - **Takes the photos for you, while you walk.** It keeps the sharpest frame of each stretch once you've
   moved far enough for good overlap, without making you stop, and skips blurry, dark and duplicate frames.
 - **Coaches you live**, one instruction at a time: slow down, you're turning in place, too close, blank
-  wall, window blowing out, tracking lost, gap in overlap, wrong height for this pass… Optional voice coaching.
+  wall, window blowing out, tracking lost, only ceiling in view, gap in overlap, wrong height for this pass… Optional
+  voice coaching.
   In front of a plain wall it asks for slower turns, and it warns "Tracking is slipping" (and holds photos)
   before tracking is lost (2.3). From the AR camera image it says "Plain wall: get the corner or the floor in
   view" when too little detail is in view (or it's bunched in one corner of the frame), and "Plain wall: turn
@@ -130,10 +140,11 @@ mode automatically.
    isn't legible even in the photos (see "How the splats are drawn"). Why three views: a sign seen from one spot
    trains a flat decal that floats when seen from anywhere else. Which things matter is your call: the app can't
    tell a room number from a brick wall, so it doesn't guess (`app/js/core/closeup.js`).
-6. If tracking is lost and the view doesn't line up again, tap **Keep scanning (new part)**, step back to where
-   it was lost and photograph what you scanned just before (the panel shows those photos and counts to 8), then
-   carry on. SplatStation joins the parts. To continue another time: **Capture more → Continue in AR** (a new
-   part too: start near one of the photos shown).
+6. If tracking is lost, hold still for a second. If photos still wait, point the phone back at what you scanned last
+   (the screen shows those photos), with a wall or furniture in view: photos carry on by themselves. If nothing
+   matches for 12 seconds a new part starts by itself (or tap **New part now**): step back to where tracking was lost,
+   photograph what you scanned just before (the panel counts to 8), then carry on. SplatStation joins the parts. To
+   continue another time: **Capture more → Continue in AR** (a new part too: start near one of the photos shown).
 7. **Done** grades the capture on the spot: *Keep capturing* or *Finish & review*.
 8. In Review: check the fixes, then **Export**, choose what to include, and **Save ZIP**. Or **Upload** it to
    the club database (below).
@@ -221,6 +232,10 @@ Building_Room_YYYYMMDD/
   every photo its `part` and `segment`. The main part (the most photos) is the one in `transforms.json` and
   `colmap/sparse/0`, and top-level `bounds` is its own outline; each part starts with photos overlapping the one
   before. `phoneLink` is how the phone lined a part up for its coverage map: approximate, not used for poses.
+- `alignLog` lists each time the app put its position right: after a loss (`lost`: how far off it was, `took` seconds,
+  the photo match), over a jump (`carried`), or a slide (`drift`, with how clearly it showed: `sure`).
+  `capture.device.depthRough` is how rough the phone's depth turned out to be: its error in metres at 1 m, growing
+  with the square of the distance.
 
 - The photos are already sharp, well-spaced keyframes, so skip any "extract frames from video" step. Treat them as a
   single camera (`--ImageReader.single_camera 1` in COLMAP).
@@ -685,10 +700,13 @@ Tested on this PC:
   kept off the walls when the outline is drawn around the door recesses, the gap pass (spots you can reach at
   the height you hold the phone, a skipped spot never coming back, everywhere you've walked counting as
   reachable), lined-up sessions sharing one map, photos while walking, coaching priority/hysteresis (slower
-  turns at plain walls, slipping tracking first), scans in parts (a loss that doesn't line up offers a new part
-  at once and the earlier map is found in the background; a slow sweep gathers views; a recorded scan with a
-  simulated loss exports two parts, and SplatStation's pairs, part fit, look-alike rejection and outline move put
-  them back together), plain-wall warnings and angled views of long walls, scoring, COLMAP/transforms export, ZIP validity,
+  turns at plain walls, slipping tracking first), losing tracking (jumps, losses with ARCore back at its
+  last position, only a ceiling, a floor or a plain hallway in view, a phone held still, slides, depth as rough as a
+  phone's, everything in view far away, the back of a cupboard next to its front, two sides of a room that look the
+  same, a height that was only a guess, and a whole capture session through a loss at the ceiling), scans in parts
+  (a view that fits nowhere starts a new part by itself and the earlier map is found in the background; a slow
+  sweep gathers views; a recorded scan with a simulated loss exports two parts, and SplatStation's pairs, part fit,
+  look-alike rejection and outline move put them back together), plain-wall warnings and angled views of long walls, scoring, COLMAP/transforms export, ZIP validity,
   splat cropping (big background splats kept, a crop changed and undone without losing anything), and walk mode (floor, walls, a plain wall of big flat splats, a table, a doorway, floor holes,
   floaters, sliding along walls, barriers on the scan outline or where walking stops, an upside-down splat of unknown size, COLMAP text and
   binary camera files), and the
@@ -838,6 +856,31 @@ Tested on this PC:
     walk mode.
 
   Not yet tried: a phone, the real SplatStation, or the live site.
+- **Losing tracking (Dec 2026)**: the app's own capture code in a simulated room and hallway, with a simulated person
+  who follows the guide, and depth about as rough as I'd expect from a phone (2 cm off at 2 m, 8 cm at 4 m, in
+  patches). 50 scans of 75–95 seconds, each with one piece of trouble after about 40: tracking gone for 3 seconds
+  (standing still or moving on, with ARCore's coordinates kept, shifted, or back at its last position), gone for 7
+  seconds while walking or turning away, a jump, several jumps in a row, or a loss while looking at the ceiling. The
+  version before started a new part in 47 of them and left the map off the screen for 29 seconds (median; 40 at most).
+  Now none of them starts a new part, the map stays on the screen throughout, and photos carry on after 2 seconds
+  (median; 15 at most). At the end the map sits a median 2 cm off, 19 cm at most.
+  - Ten real scans: tracking lost at 251 moments, each with three ways ARCore can come back (coordinates kept,
+    shifted by about 40 cm and 8°, or back at its last position). The view afterwards is photos taken later in that
+    scan; the depth comes from the solved scan's points, so it has more gaps than a phone's. Of these 753 losses the
+    version before carried on by itself after 115, 12 of them in a wrong place (up to 2.6 m off). Now it's 524, none in
+    a wrong place: a median 2.5 cm off, 20 cm at most. The rest start a new part.
+  - 704 single losses in the simulation, the phone held almost still afterwards at a random spot: when the app carried
+    on, it was never more than 17 cm off. Of 384 with the phone pointing at the floor or ceiling, it carried on once, at
+    the right place. Of 576 harder ones, up to 3 m on and turned right round, it found the place in 406: a median 2 cm
+    off, 36 cm at most.
+  - Slides within a second (22–31 cm): 88 of 96 were put right, to within 18 cm; 8 were still 22–75 cm off after 16
+    seconds. A slow one (20 cm over 12 seconds) mostly stays: 15 of 32 were still 17–28 cm off.
+  - 24 scans without any trouble: nothing was "corrected". With depth three times that rough, 1 of 12 was, by 19 cm.
+  - In the Practice room, in a real browser: lost at the ceiling, it asks to tilt down, shows the last photos and carries
+    on within 2 cm; lined up by *Show me on the map* after a new part, the two parts come out within 7 cm.
+
+  The first version did all of this with exact depth and failed with rough depth, so the checks now use both.
+  Not yet tried: the Pixel (see below).
 - **Close-ups (2.9)** in the Practice room with its autopilot, using the 3-D view in a preview window at about
   1.5 frames a second. A checkered poster 1.3 m away was marked. The guide sent the phone to its three views
   ("walk to the marker", "Closer", "Hold steady"), and the capture kept one close-up with all 3 views done and
@@ -900,10 +943,16 @@ Not yet tested, because it needs real hardware: a live ARCore session on your Pi
 - **Splats on the phone since December 2026**: the club site's page now blends in 10 bits and draws every splat facing
   you. Emulated phone sizes on a PC look right; on the Pixel, see whether walking is as smooth as before. If it
   isn't, add `&render=fast` to the link and compare.
-- **Scans in parts on the Pixel**: lose tracking on purpose at a blank wall (or cover the camera for a few
-  seconds and turn), tap *Keep scanning (new part)*, take the overlap photos, and check that SplatStation's log
-  says both parts were joined. Also how often "Plain wall: get the corner or the floor in view" shows in a plain
-  hallway: its thresholds come from saved photos, not from live tracking losses, so they may need moving.
+- **Losing tracking on the Pixel (Dec 2026)**: cover the camera for a few seconds, take two steps and uncover it with
+  something you scanned in view: the last photos should come up, and photos carry on within a few seconds. Then do the
+  same facing the ceiling (it should ask you to tilt down) and a plain wall (after 12 seconds a new part starts by
+  itself; take the overlap photos, and check that SplatStation's log says both parts were joined). Walk one long
+  hallway without covering anything as well: nothing should jump. See whether the picture stutters while the app looks
+  for its place: one look takes about 0.1 s on a PC, 0.3 at most, every 0.8 s, and longer on a phone. The export's
+  `alignLog` says what the app did and `capture.device.depthRough` how rough the phone's depth is; the simulated one
+  was 0.004–0.008.
+  Also how often "Plain wall: get the corner or the floor in view" shows in a plain hallway: its thresholds come from
+  saved photos, not from live tracking losses, so they may need moving.
 - **Scans only (2.7)** was tried against the stand-in database, not yet with a real member's scan: send one from a
   phone (graded B or better), import and build it on SplatStation, then approve it on the Club page and check the
   points on the leaderboard and the space on both campus maps.

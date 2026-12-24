@@ -340,8 +340,8 @@ input[type=checkbox]:checked::after { content: ''; width: 9px; height: 5px; bord
 .cue-sub:empty { display: none; }
 .cue.hold { border-color: rgba(52, 211, 153, 0.45); }
 .cue.hold .cue-icon { color: var(--good); }
-.cue.height { border-color: color-mix(in srgb, var(--warn) 55%, transparent); }
-.cue.height .cue-icon { color: var(--warn); }
+.cue.height, .cue.lost { border-color: color-mix(in srgb, var(--warn) 55%, transparent); }
+.cue.height .cue-icon, .cue.lost .cue-icon { color: var(--warn); }
 .cue.turn .cue-icon .ic, .cue.around .cue-icon .ic { animation: nudge 1s ease-in-out infinite; }
 @keyframes nudge { 50% { opacity: 0.55; } }
 .pill-btn { position: absolute; left: 50%; top: calc(50% + 104px); transform: translateX(-50%); display: inline-flex; align-items: center; gap: 7px; border-radius: var(--r); padding: 7px 14px; color: var(--text); font-size: 0.86rem; font-weight: 550; cursor: pointer; }
@@ -408,7 +408,7 @@ input[type=checkbox]:checked::after { content: ''; width: 9px; height: 5px; bord
 .align-pad-hint { position: absolute; left: 50%; bottom: calc(160px + var(--safe-bottom)); transform: translateX(-50%); font-family: var(--mono); font-size: 0.66rem; color: var(--accent); text-transform: uppercase; letter-spacing: 0.1em; background: var(--glass); border: 1px solid color-mix(in srgb, var(--accent) 35%, transparent); border-radius: var(--r); padding: 5px 10px; white-space: nowrap; pointer-events: none; }
 .ghost-photo { position: absolute; inset: 0; width: 100%; height: 100%; object-fit: cover; opacity: 0.38; pointer-events: none; mix-blend-mode: screen; }
 .cap.aligning .hud-bottom .shutter, .cap.aligning .hud-bottom .rec { opacity: 0.35; }
-.cap.aligning .readouts { display: none; }
+.cap.aligning .readouts, .cap.carded .readouts { display: none; }
 .map-sheet { position: absolute; inset: calc(56px + var(--safe-top)) 10px calc(14px + var(--safe-bottom)); z-index: 9; display: flex; flex-direction: column; gap: 8px; padding: 13px 14px; border-radius: var(--r); background: rgba(9, 11, 14, 0.94); border: 1px solid color-mix(in srgb, var(--accent) 35%, transparent); backdrop-filter: blur(14px); -webkit-backdrop-filter: blur(14px); }
 .map-sheet-frame { position: relative; flex: 1; min-height: 0; border: 1px solid var(--glass-line); border-radius: var(--r); background: rgba(0, 0, 0, 0.35); overflow: hidden; }
 .map-sheet-canvas { position: absolute; inset: 0; width: 100%; height: 100%; touch-action: none; cursor: crosshair; }

@@ -11,9 +11,9 @@ import { Bounds, polyArea, polyCentroid } from '../core/bounds.js';
 import { Guide } from '../core/guide.js';
 import { CloseUp } from '../core/closeup.js';
 import { Relocalizer } from './relocalizer.js';
-import { spaceOf, boundsFor, mainSpace, framesIn } from '../core/spaces.js';
+import { spaceOf, boundsFor, mainSpace, framesIn, spaceXf, moveBounds } from '../core/spaces.js';
 import { integrateFrames } from '../core/score.js';
-import { xfPose, xfPoints, xfInverse, xfCompose } from '../core/align.js';
+import { xfPose, xfPoints, xfApply, xfApplyDir, xfInverse, xfCompose, poseHeading, mapFloor, isBelow } from '../core/align.js';
 import { makeKey, liveImage, grayFromBlob } from '../core/photomatch.js';
 import { boundsGeometry, chevronTrail, standMarker, ghostPhone, cursorGeometry } from './guideDraw.js';
 import { crc32 } from '../core/zip.js';
@@ -24,6 +24,7 @@ import * as store from '../data/store.js';
 import { uid } from '../data/store.js';
 
 const ANALYSIS_INTERVAL = 0.1; // s
+const LIVE_IMAGE_INTERVAL = 0.3; // s between camera images compared with earlier photos
 const DEPTH_SEEN_INTERVAL = 0.25; // s
 const GUIDE_INTERVAL = 0.5; // s
 const AREA_DONE = 0.85; // weighted surface coverage that counts as a complete scan area
@@ -60,10 +61,12 @@ export class CaptureSession {
     this.space = this.segment * 100; // this session's own coordinates until it's lined up with an earlier one
     this.splits = 0;
     // Parts (spaces.js): photos are recorded in this part's own coordinates (this.space). The coverage
-    // map may be shown in an earlier part's (viewSpace) once the background search lines them up;
-    // recXf then takes the shown coordinates back to this part's.
+    // map may be shown in an earlier part's (viewSpace): once the background search lines them up, or at a
+    // best guess until then (_placeOn). recXf then takes the shown coordinates back to this part's.
     this.viewSpace = this.space;
     this.recXf = null;
+    this.own = null; // while its place is only a guess: this part's own map, which tracking is checked against
+    this.ownBounds = null; // … and the scan area if it was changed meanwhile, in this part's own coordinates
     this.frameGen = 0; // counts changes of the coordinates shown: a photo framed before one is dropped
     this.home = null; // the earlier map being searched for in the background: {voxels, space, bounds, floorY}
     this.overlap = null; // a new part's first photos, of what was already covered: {need, got, refs}
@@ -79,6 +82,7 @@ export class CaptureSession {
     this.sharpRef = new SharpnessReference();
     this.motionWin = new MotionWindow(3);
     this.par3 = null;
+    this.fovV = 60; // degrees, until the first frame tells
 
     // Scan area. A new AR session has its own coordinates: the earlier area comes back once the
     // session has been lined up with the scan (resume()).
@@ -199,9 +203,9 @@ export class CaptureSession {
   }
 
   /** Search for an earlier map in the background (relocalizer.watch); found, it's shown again (_linkHome). */
-  _watchHome(home) {
-    this.home = { ...home, floorY: home.bounds && home.bounds.poly ? home.bounds.floorY : home.voxels.floorY() };
-    if (this.reloc) this.reloc.watch(this.home, this.lastT || 0);
+  _watchHome(home, was = null) {
+    this.home = { ...home, floorY: mapFloor(home.voxels) };
+    if (this.reloc) this.reloc.watch(this.home, this.lastT || 0, { was });
   }
 
   /** Tracked photos taken in this part so far. */
@@ -213,12 +217,38 @@ export class CaptureSession {
 
   /** Tracked photos that belong on the map shown, with their poses in its coordinates (cached). */
   shownFrames() {
-    const key = `${this.frames.length}|${this.viewSpace}|${(this.capture.links || []).length}`;
+    const key = `${this.frames.length}|${this.viewSpace}|${(this.capture.links || []).length}|${this.frameGen}`;
     if (this._shownKey !== key) {
       this._shownKey = key;
-      this._shownList = framesIn(this.frames, this.capture, this.viewSpace, undefined, { points: false });
+      // The guess this part is shown at counts as a link here (it's never saved as one).
+      const at = this.own ? [{ from: this.space, to: this.viewSpace, xf: this.reloc.view }] : [];
+      const capture = at.length ? { ...this.capture, links: [...(this.capture.links || []), ...at] } : this.capture;
+      this._shownList = framesIn(this.frames, capture, this.viewSpace, undefined, { points: false });
     }
     return this._shownList;
+  }
+
+  /** Earlier photos' keys (photomatch.js) in a space's coordinates, with those of the parts lined up with it. */
+  keysIn(space) {
+    const links = this.capture.links || null;
+    if (this._keyLinks !== links || !this._keyXfs) {
+      this._keyLinks = links;
+      this._keyXfs = new Map();
+    }
+    const out = [];
+    for (const k of this.photoKeys) {
+      if (k.space === space) {
+        out.push(k);
+        continue;
+      }
+      const way = `${k.space}>${space}`;
+      if (!this._keyXfs.has(way)) this._keyXfs.set(way, spaceXf(this.capture, k.space, space));
+      const x = this._keyXfs.get(way);
+      if (!x) continue;
+      if (!k.moved || k.moved.x !== x) k.moved = { x, key: { ...k, space, pts: xfPoints(x, k.pts), pos: xfApply(x, k.pos), fwd: xfApplyDir(x, k.fwd) } };
+      out.push(k.moved.key);
+    }
+    return out;
   }
 
   /** Photo keys from saved thumbnails, a few at a time so the AR view keeps running. */
@@ -237,40 +267,133 @@ export class CaptureSession {
   }
 
   /**
-   * Keep scanning as a new part (tracking was lost and the view didn't line up again): a new segment
-   * in the AR frame as it is now, with its own coordinates and an empty coverage map. Its first photos
-   * should overlap what was already covered: SplatStation joins the parts from those. The map so far
-   * keeps its scan area (the crop outline stays in its coordinates) and is searched for in the
-   * background; once it's found, the coverage map is put back together on screen.
+   * Carry on as a new part (tracking was lost and the view didn't line up again): a new segment in the AR
+   * frame as it is now, with its own coordinates and its own coverage map. Its first photos should overlap
+   * what was already covered: SplatStation joins the parts from those. The map so far is searched for in the
+   * background (_linkHome). With a guess at where this part is on it, it stays on screen meanwhile, with the
+   * scan area and the path; without one, the new part starts on an empty map.
+   * @param {{yaw, t}|null} [o.guess] this part's coordinates → those of the map tracked so far
+   * @param {{yaw, t}|null} [o.kept] the alignment with that map before tracking was lost
    * @param {boolean} [o.watch] search for the earlier map in the background (default true)
    */
-  startNewPart({ watch = true } = {}) {
+  startNewPart({ guess = null, kept = null, watch = true } = {}) {
     if (!this.reloc) return;
     if (this.closeup) this._endCloseUp(true); // its point is in the coordinates that are about to go
-    const shown = { voxels: this.voxels, space: this.viewSpace, bounds: this.bounds, guide: this.guide };
-    // The map to search for: the one shown, or the earlier one this part was still looking for when
-    // that's bigger (a short part that never lined up is left to SplatStation).
     const solid = (m) => m.voxels.stats().solid;
-    const home = this.home && this.home.space !== shown.space && solid(this.home) > solid(shown) ? this.home : shown;
-    const refs = this.frames.filter((f) => f.tracked && spaceOf(f, this.capture) === this.space).slice(-3).map((f) => f.id);
+    const view = this.own ? this.reloc.view : null;
+    const shown = { voxels: this.voxels, space: this.viewSpace, bounds: this.bounds, guide: this.guide };
+    const last = this.own ? { voxels: this.own, space: this.space, bounds: Bounds.from(this.ownBounds), guide: null } : shown;
+    // The map to search for: the one tracked so far, or the earlier one this part was still looking for when
+    // that's bigger (a short part that never lined up is left to SplatStation).
+    const home = this.home && this.home.space !== last.space && solid(this.home) > solid(last) ? this.home : last;
+    const refs = this.placePhotos();
     this.reloc.newPart();
     this.reloc.unwatch();
     this.home = null;
-    this.segment++;
-    this.capture.segments = Math.max(this.capture.segments || 0, this.segment);
+    // Lost again before its first photo, the same part just starts over.
+    const again = this.partNo > 1 && !this.frames.some((f) => f.segment === this.segment);
+    if (!again) {
+      this.segment++;
+      this.capture.segments = Math.max(this.capture.segments || 0, this.segment);
+      this.partNo++;
+    }
+    const used = new Set([home.space, shown.space, ...this.frames.map((f) => spaceOf(f, this.capture))]);
     this.space = this.segment * 100;
-    while (this.frames.some((fr) => spaceOf(fr, this.capture) === this.space)) this.space++;
+    while (used.has(this.space)) this.space++;
     this.viewSpace = this.space;
     this.recXf = null;
-    this.partNo++;
+    this.own = null;
+    this.ownBounds = null;
     this.resumed = null;
     this.voxels = new VoxelMap(this.template.voxel, this.template.maxObsDist);
     this.bounds = null;
     this.guide = this.sixdof ? new Guide({ template: this.template, bounds: null, voxels: this.voxels }) : null;
-    this._newFrame();
-    if (watch && solid(home) >= 50) this._watchHome(home);
+    const toShown = (x) => (x && view ? xfCompose(view, x) : x); // the last part may have been shown at a guess too
+    const here = home.space === shown.space;
+    if (watch && solid(home) >= 50) this._watchHome(home, home === last ? kept : here ? toShown(kept) : null);
+    if (guess && solid(shown) >= 50) {
+      this._placeOn(shown, toShown(guess), !view);
+      if (this.home && here) this.reloc.hint(this.reloc.view);
+    } else this._newFrame();
     this.overlap = { need: OVERLAP_PHOTOS, got: 0, refs, reason: 'lost' };
-    this._emit('newPart', { reason: 'lost', part: this.partNo, refs });
+    this._emit('newPart', { reason: 'lost', part: this.partNo, refs, placed: !!this.own, again });
+  }
+
+  /**
+   * Show this part on an earlier map at a best guess `G` (this part's coordinates → that map's), so its
+   * coverage, scan area and path stay on screen until the background search finds the exact place. Photos are
+   * still recorded in this part's own coordinates, tracking is checked against its own map (own), and the
+   * guess isn't saved.
+   * @param {boolean} [copy] draw on a copy: the map itself stays as it is, to be searched for
+   */
+  _placeOn(map, G, copy = true) {
+    if (!this.own) this.own = this.voxels;
+    if (map.guide) this._doneBefore = new Set((map.guide.stations || []).filter((s) => s.done));
+    this.voxels = copy ? map.voxels.clone() : map.voxels;
+    const mine = this._mine(G);
+    if (mine.length) integrateFrames(this.voxels, mine);
+    this.viewSpace = map.space;
+    this.recXf = xfInverse(G);
+    this.reloc.view = G;
+    this.bounds = Bounds.from(this.ownBounds ? moveBounds(this.ownBounds, G, map.space) : map.bounds ? map.bounds.toJSON() : null);
+    this.voxels.setBounds(this.bounds);
+    this.guide = map.guide || new Guide({ template: this.template, bounds: null, voxels: this.voxels });
+    this.guide.voxels = this.voxels;
+    this.guide.bounds = this.bounds;
+    this._newFrame();
+  }
+
+  /** This part's photos, moved by `x`. */
+  _mine(x) {
+    return this.frames.filter((f) => f.tracked && f.pose && spaceOf(f, this.capture) === this.space)
+      .map((f) => ({ ...f, pose: xfPose(x, f.pose), pts: f.pts && f.pts.length ? xfPoints(x, f.pts) : null }));
+  }
+
+  /**
+   * "I'm here" on the earlier map, for a part that isn't lined up with it yet: it's shown there, and searched for
+   * around there.
+   * @param {number[]} p [x, z] in that map's coordinates
+   * @param {number|null} heading which way the phone faces (poseHeading), or null when not given
+   */
+  placeOnMap(p, heading) {
+    const raw = this._rawNow();
+    if (!this.home || !raw) return false;
+    const at = xfPose(this.reloc.xf, raw); // in this part's own coordinates
+    const yaw = heading != null ? heading - poseHeading(at) : this.own ? this.reloc.view.yaw : 0;
+    const r = xfApplyDir({ yaw }, [at[12], 0, at[14]]);
+    const floor = this.home.floorY, low = mapFloor(this.own || this.voxels), mine = low != null && isBelow(low, at[13]) ? low : at[13] - 1.4;
+    const G = { yaw: Math.atan2(Math.sin(yaw), Math.cos(yaw)), t: [p[0] - r[0], floor == null ? 0 : floor - mine, p[1] - r[2]] };
+    this.reloc.hint(G, heading == null ? 3 : 1.5, heading == null ? 180 : 40);
+    if (heading != null || this.own) this._placeOn(this.home, G);
+    this.reloc.bg.byHand = true;
+    return true;
+  }
+
+  /** The place this part was shown at turned out wrong: only its own map again, until the earlier one is found. */
+  _unplace() {
+    if (!this.own) return;
+    if (this.closeup) this._endCloseUp(true);
+    // Spots of the path that photos seemed to reach from the wrong place are still to do.
+    const g = this.home && this.home.guide;
+    if (g && this._doneBefore) for (const s of g.stations || []) s.done = s.done && this._doneBefore.has(s);
+    this.voxels = this.own;
+    this.own = null;
+    this.viewSpace = this.space;
+    this.recXf = null;
+    this.reloc.view = null;
+    this.bounds = this.ownBounds ? Bounds.from(this.ownBounds) : null;
+    this.ownBounds = null;
+    this.voxels.setBounds(this.bounds);
+    this.guide = new Guide({ template: this.template, bounds: this.bounds, voxels: this.voxels });
+    this._newFrame();
+    this._emit('misplaced');
+  }
+
+  /** The map "Where are you?" is asked on: the one shown, or the earlier one this part belongs on. */
+  placeMap() {
+    const h = this.reloc && this.reloc.mode === 'search' ? null : this.home;
+    if (!h) return { voxels: this.voxels, frames: this.shownFrames(), space: this.viewSpace, bounds: this.bounds };
+    return { voxels: h.voxels, frames: framesIn(this.frames, this.capture, h.space, undefined, { points: false }), space: h.space, bounds: h.bounds };
   }
 
   /** What depends on the coordinates shown starts again (they just changed). */
@@ -307,22 +430,27 @@ export class CaptureSession {
     if (this.closeup) this._endCloseUp(true); // the view moves to the earlier part's coordinates
     const link = { from: this.space, to: home.space, xf: { yaw: +x.yaw.toFixed(5), t: x.t.map((v) => +v.toFixed(4)) }, at: Date.now() };
     this.capture.links = [...(this.capture.links || []).filter((l) => l.from !== this.space), link];
-    const mine = this.frames.filter((f) => f.tracked && f.pose && spaceOf(f, this.capture) === this.space);
-    integrateFrames(home.voxels, mine.map((f) => ({ ...f, pose: xfPose(x, f.pose), pts: f.pts && f.pts.length ? xfPoints(x, f.pts) : null })));
-    this.reloc.xf = xfCompose(x, this.reloc.xf);
-    this.reloc.lastGood = null;
-    this.reloc.clock = [];
-    this.reloc.pendingDrift = null;
+    integrateFrames(home.voxels, this._mine(x));
+    const placed = !!this.own, area = this.ownBounds; // drawn while the place was a guess: now it's known where
     this.recXf = xfInverse(x);
     this.viewSpace = home.space;
     this.voxels = home.voxels;
-    this.bounds = home.bounds || null;
+    this.own = null;
+    this.ownBounds = null;
+    this.reloc.onMap(x);
+    this.bounds = area ? Bounds.from(moveBounds(area, x, home.space)) : home.bounds || null;
     this.voxels.setBounds(this.bounds);
     this.guide = home.guide || new Guide({ template: this.template, bounds: this.bounds, voxels: this.voxels });
+    this.guide.voxels = this.voxels;
     this.guide.bounds = this.bounds;
     this.home = null;
+    if (area) {
+      const { [this.space]: _, ...others } = this.capture.boundsBySpace || {};
+      this.capture.boundsBySpace = others;
+      this._saveBounds();
+    }
     this._newFrame();
-    this._emit('partsLinked', { part: this.partNo, area: !!(this.bounds && this.bounds.poly) });
+    this._emit('partsLinked', { part: this.partNo, area: !!(this.bounds && this.bounds.poly), placed });
   }
 
   pause() {
@@ -374,13 +502,14 @@ export class CaptureSession {
     this.capture.stats = { ...this.stats };
     this.capture.passIndex = this.passIndex;
     this.capture.closeups = this.closeups;
-    if (this.reloc && this.reloc.log.length) this.capture.alignLog = [...(this.capture.alignLog || []), ...this.reloc.log.splice(0)].slice(-50);
+    if (this.reloc && this.reloc.log.length) this.capture.alignLog = [...(this.capture.alignLog || []), ...this.reloc.log.splice(0)].slice(-200);
     this.capture.device = {
       ua: navigator.userAgent,
       camera: this.source.info.label,
       camW: this.source.info.camW,
       camH: this.source.info.camH,
       depth: !!this.source.info.depth,
+      depthRough: this.reloc && this.reloc.roughs.length ? +this.reloc.rough.toFixed(4) : (this.capture.device || {}).depthRough,
     };
     await store.putCapture(this.capture);
   }
@@ -496,11 +625,18 @@ export class CaptureSession {
     return true;
   }
 
-  /** Remember the scan area with the capture, per coordinate space (the one it's shown in). */
+  /**
+   * Remember the scan area with the capture, per coordinate space: the one it's shown in, or this part's own while
+   * its place on the map shown is only a guess (the earlier part keeps its own outline then).
+   */
   _saveBounds() {
-    const json = this.bounds ? this.bounds.toJSON() : null;
+    let json = this.bounds ? this.bounds.toJSON() : null, space = this.viewSpace;
+    if (this.own) {
+      space = this.space;
+      json = this.ownBounds = json ? moveBounds(json, this.recXf, space) : null;
+    }
     this.capture.bounds = json;
-    this.capture.boundsBySpace = { ...(this.capture.boundsBySpace || {}), [this.viewSpace]: json };
+    this.capture.boundsBySpace = { ...(this.capture.boundsBySpace || {}), [space]: json };
   }
 
   /** Skip the spot the guide is currently pointing at (a close-up's: that view of it). */
@@ -585,10 +721,13 @@ export class CaptureSession {
     return this.lastPose ? this.lastPose[13] - 1.35 : 0;
   }
 
-  /** Where the practice room's autopilot should walk and aim next. */
+  /** Where the practice room's autopilot should walk and aim next: {pos, aim}, as shown. */
   autopilotTarget() {
+    const R = this.reloc;
+    // Tracking lost: it holds still, as asked, then looks around from there.
+    if (this.lostT != null || (R && R.mode === 'check')) return { look: this.lostT == null && this.lastT - R.state.t0 > 2.5 };
     // While re-aligning there's no guide target: the practice tour just looks around.
-    if (!this.guide || !this.lastPose || this.boundsDraft || (this.reloc && this.reloc.holding)) return null;
+    if (!this.guide || !this.lastPose || this.boundsDraft || (R && R.holding)) return null;
     if (this.closeup) {
       const v = this.closeup.next;
       return v ? { pos: v.pos, aim: v.aim } : null;
@@ -605,8 +744,10 @@ export class CaptureSession {
     // Line the pose up with the scan. In place: the screen projection, depth points and overlay all
     // share this array, so they follow.
     const raw = this.reloc && fi.pose ? this.reloc.apply(fi) : null;
-    if (this.reloc) this.reloc.frame(fi, raw, t, dt);
+    if (this.reloc) this.reloc.frame(fi, raw, t);
     const holding = !!(this.reloc && this.reloc.holding);
+    if (holding && !this.held) this.keyframer.cancel(); // a photo that was due waits for a sure position
+    this.held = holding;
     if (this.recording && !this.paused) this.stats.activeSec += dt;
     const L = this.live;
     L.t = t;
@@ -619,6 +760,7 @@ export class CaptureSession {
     if (fi.intr && !this.fovSet) {
       const fov = fovFromIntrinsics(fi.intr);
       this.keyframer.setFov((fov.h + fov.v) / 2);
+      this.fovV = fov.v;
       this.fovSet = true;
     }
     // Orientation lock: portrait/landscape must not change mid-capture.
@@ -629,11 +771,10 @@ export class CaptureSession {
     }
     if (fi.trackState === 'lost' && this.recording && !this.paused) this.stats.lostSec += dt;
     if (!fi.pose) {
-      this.prevPose = null;
-      L.primary = { id: 'lost', level: 'bad', title: 'Tracking lost', detail: 'Hold still and aim at a detailed, well-lit area until tracking comes back.' };
-      L.targetScreen = null;
+      this._noPose(t);
       return;
     }
+    this.lostT = null;
     const pose = fi.pose;
     this.lastPose = pose;
     const pos = posePosition(pose);
@@ -671,6 +812,7 @@ export class CaptureSession {
         const g = holding ? fi.depth.grid(32, 24) : fi.depth.grid(24, 18);
         if (!holding && g.xyz.length) {
           this.voxels.integrate(g.xyz, pos);
+          if (this.own) this.own.integrate(xfPoints(this.recXf, g.xyz), xfApply(this.recXf, pos));
           if (this.reloc) this.reloc.mapUpdated(t);
         }
         if (this.reloc) this.reloc.addDepth(g, raw, fi.intr, t);
@@ -680,7 +822,7 @@ export class CaptureSession {
       const ev = this.reloc.tick(t);
       if (ev) this._onRelocEvent(ev);
       // The coordinates just changed: this frame's pose is still in the old ones, so it frames no photo.
-      if (ev && /^(partsLinked|realigned|corrected|trackingBack)$/.test(ev.type)) {
+      if (ev && /^(partsLinked|misplaced|realigned|corrected|trackingBack|gaveUp)$/.test(ev.type)) {
         this.live.reloc = null;
         return;
       }
@@ -688,7 +830,7 @@ export class CaptureSession {
     this.live.reloc = this.reloc && this.reloc.mode ? this._relocState() : null;
     const bg = this.reloc && this.reloc.bg;
     this.live.part = this.sixdof ? {
-      no: this.partNo, linked: this.viewSpace !== this.space, searching: !!bg, confidence: bg ? bg.confidence : 0,
+      no: this.partNo, linked: this.viewSpace !== this.space && !this.own, placed: !!this.own, searching: !!bg, confidence: bg ? bg.confidence : 0,
       overlap: this.overlap && !this.overlap.done ? { got: this.overlap.got, need: this.overlap.need, reason: this.overlap.reason } : null,
     } : null;
 
@@ -707,7 +849,7 @@ export class CaptureSession {
     // Image analysis at ~10 Hz.
     if (fi.requestAnalysis && !this.analysisPending && t - (this.lastAnalysis ? this.lastAnalysis.t : 0) >= ANALYSIS_INTERVAL) {
       this.analysisPending = true;
-      const snap = { t, pose: pose.slice(), intr: fi.intr, raw: raw ? raw.slice() : null };
+      const snap = { t, pose: pose.slice(), intr: fi.intr, raw: raw ? raw.slice() : null, arGen: this.reloc ? this.reloc.gen : 0 };
       fi.requestAnalysis()
         .then((a) => this._onAnalysis(a, snap))
         .catch((e) => console.warn('analysis', e))
@@ -788,10 +930,60 @@ export class CaptureSession {
     L.pose = pose;
   }
 
+  /**
+   * No position in this frame: tracking is lost, or AR has only just started. Nothing on screen points anywhere
+   * then, and after a moment the coach says so out loud (a blink of a frame or two isn't worth a word).
+   */
+  _noPose(t) {
+    const L = this.live;
+    this.prevPose = null;
+    this.target = null;
+    L.targetScreen = null;
+    L.reloc = null;
+    L.stuck = false;
+    if (!this.lastPose) {
+      L.primary = { id: 'starting', level: 'info', title: 'Starting AR…', detail: 'Move the phone slowly from side to side, aimed at something with detail.' };
+      return;
+    }
+    if (this.lostT == null) {
+      this.lostT = t;
+      this.lostCoachT = -1;
+    }
+    if (t - this.lostT < 0.3) return;
+    const ov = this.source.overlay;
+    if (L.guide && ov && this.sixdof) {
+      ov.setTris('guide', null);
+      ov.setTarget(null);
+    }
+    L.guide = null;
+    L.closeup = null;
+    L.cue = { kind: 'lost', key: 'lost', arrow: 0, label: 'Hold still', sub: 'Tracking lost' };
+    this.cueKey = null; // the next instruction shows at once
+    if (t - this.lostCoachT < ANALYSIS_INTERVAL) return;
+    this.lostCoachT = t;
+    // Only the rule for lost tracking: there's no picture to judge the rest by.
+    const res = this.coach.update({
+      t, trackState: 'lost', rotSpeed: 0, linSpeed: this.sixdof ? 0 : null, flowSpeed: 0, relSharp: 1, blurRisk: 0, mean: 128, clipHi: 0, clipLo: 0,
+      texture: 1, spread: 1, rotInPlace: false, depthMed: 0, exposureJumps: 0, heightHint: null, guidance: null,
+    });
+    if (res.primary.id !== 'lost') return;
+    if (L.primary && L.primary.id !== 'lost') this._emit('trackingLost');
+    Object.assign(L, { primary: res.primary, active: res.active, chips: res.chips });
+  }
+
   _onRelocEvent(ev) {
-    if (ev.type === 'searching' || ev.type === 'newPartOffer') this.keyframer.cancel();
+    if (ev.type === 'searching') this.keyframer.cancel();
+    // The view didn't match in time: scanning carries on by itself, as a new part.
+    if (ev.type === 'gaveUp') {
+      this.startNewPart({ guess: ev.guess, kept: ev.kept });
+      return;
+    }
     if (ev.type === 'partsLinked') {
       this._linkHome(ev.xf);
+      return;
+    }
+    if (ev.type === 'misplaced') {
+      this._unplace();
       return;
     }
     if (ev.type === 'realigned' || ev.type === 'trackingBack' || ev.type === 'corrected') {
@@ -805,23 +997,45 @@ export class CaptureSession {
   }
 
   /** Alignment status for the HUD. */
+  /**
+   * Whether a view shows only the ceiling (1: tilt down) or the floor (-1: tilt up), or more than that (0). Those look
+   * the same everywhere, so no place is recognised by them.
+   */
+  _steep(pose) {
+    if (!pose) return 0;
+    const el = Math.asin(clamp(poseForward(pose)[1], -1, 1)) / DEG, half = this.fovV / 2;
+    return el - half > 5 ? 1 : el + half < -20 ? -1 : 0;
+  }
+
+  /** The photos to point the phone back at: this part's last three that show more than the ceiling or the floor. */
+  placePhotos() {
+    const last = [];
+    for (let i = this.frames.length - 1; i >= 0 && last.length < 8; i--) {
+      const f = this.frames[i];
+      if (f.tracked && spaceOf(f, this.capture) === this.space) last.unshift(f);
+    }
+    if (!last.length) return this.overlap ? this.overlap.refs : [];
+    return last.filter((f) => !this._steep(f.pose)).slice(-3).map((f) => f.id);
+  }
+
   _relocState() {
     const r = this.reloc, st = r.state || {};
     return {
       mode: r.mode, reason: st.reason, status: st.status, confidence: st.confidence || 0, preview: !!st.preview,
       manual: !!st.manual, hint: st.mapHint || null, since: this.lastT - (st.t0 || this.lastT), frames: st.frames ? st.frames.length : 0,
-      metrics: st.metrics || null, photos: this.photoKeys.filter((k) => k.space === this.viewSpace).length,
+      left: r.mode === 'check' ? r.timeLeft(this.lastT) : null, sure: !!st.agree, steep: this._steep(this.lastPose),
+      metrics: st.metrics || null, photos: this.keysIn(this.viewSpace).length,
     };
   }
 
   /** "I'm here" on the map while searching: [x, z] in scan coordinates, heading or null. */
   hintMapPosition(p, heading) {
-    if (this.reloc && this.reloc.mode === 'search') this.reloc.hintMap(p, heading, this.reloc.prevRaw || this._rawNow());
+    if (this.reloc && this.reloc.mode === 'search') this.reloc.hintMap(p, heading, this._rawNow());
   }
 
   /** Line up by hand while searching (drag on screen). */
   nudgeAlignment(right, forward, turnDeg) {
-    if (this.reloc && this.reloc.mode === 'search') this.reloc.nudge(right, forward, turnDeg, this.reloc.prevRaw || this._rawNow());
+    if (this.reloc && this.reloc.mode === 'search') this.reloc.nudge(right, forward, turnDeg, this._rawNow());
   }
 
   /** Accept the alignment shown on screen. */
@@ -831,11 +1045,9 @@ export class CaptureSession {
     if (ev) this._onRelocEvent(ev);
   }
 
-  /** Instead of the new part on offer: search the scan for where the phone is (photos wait meanwhile). */
-  findPlace() {
-    if (!this.reloc || this.reloc.mode !== 'offer') return;
-    const st = this.reloc.state || {};
-    this._onRelocEvent(this.reloc.begin(st.reason || 'lost', this.lastT, { priors: st.priors || [] }));
+  /** Don't wait for the view to match: carry on as a new part now. */
+  newPartNow() {
+    if (this.reloc) this._onRelocEvent(this.reloc.giveUp(this.lastT));
   }
 
   /** "I'm standing where this photo was taken." */
@@ -845,14 +1057,15 @@ export class CaptureSession {
 
   /** Check the alignment now (the user thinks the dots are off). */
   realignNow() {
-    if (!this.reloc || this.reloc.mode) return;
+    if (!this.reloc || this.reloc.mode || this.own) return;
     const ev = this.reloc.begin('manual', this.lastT, { priors: [{ xf: { ...this.reloc.xf, t: this.reloc.xf.t.slice() }, radius: 1.5, yawRange: 30 }] });
     this._onRelocEvent(ev);
   }
 
+  /** The phone's latest pose in the AR frame. */
   _rawNow() {
-    const r = this.reloc;
-    return r && r.recent.length ? r.recent[r.recent.length - 1].pose : null;
+    const tr = this.reloc ? this.reloc.track : [];
+    return tr.length ? tr[tr.length - 1].pose : null;
   }
 
   /**
@@ -860,16 +1073,23 @@ export class CaptureSession {
    * hold still. Turning is measured from the phone's heading, so "right" is always screen-right.
    * The kind of instruction only changes once a new one has held for a moment (no flicker between
    * directions); the numbers update live.
-   * @returns {{kind: 'turn'|'tilt'|'around'|'walk'|'hold', arrow: number, label: string, dist?: number}|null}
+   * After lost tracking there's nothing to point at: hold still ('lost'), then look around ('look').
+   * @returns {{kind: 'turn'|'tilt'|'around'|'walk'|'hold'|'lost'|'look', arrow: number, label: string, dist?: number}|null}
    *   arrow: screen direction in degrees (0 = up, 90 = right)
    */
   _cue(pos, pose, t) {
+    const R = this.live.reloc;
+    if (R && R.mode === 'check' && !this.paused) {
+      if (R.steep && R.since > 1) return this._settle({ kind: 'tilt', key: 'steep' + R.steep, arrow: R.steep > 0 ? 180 : 0, label: R.steep > 0 ? 'Tilt down' : 'Tilt up', sub: 'Get a wall in view' }, t);
+      // Held still, a second or so is enough. After that, more of what was scanned has to come into view.
+      return this._settle(R.since < 2.5
+        ? { kind: 'lost', key: 'check', arrow: 0, label: 'Hold still', sub: 'Finding your place' }
+        : { kind: 'look', key: 'look', arrow: 0, label: 'Look around slowly', sub: 'Aim at what you scanned' }, t);
+    }
     const gs = this.live.guide;
     if (!gs || !gs.next || !gs.phase || this.paused || this.boundsDraft || this.settings.guide === false) return this._settle(null, t);
     const fwd = poseForward(pose);
-    // Heading = where the phone points, or the top of the screen when it points straight down.
-    const f = Math.abs(fwd[1]) > 0.95 ? [pose[4], 0, pose[6]] : fwd;
-    const hd = Math.atan2(f[0], f[2]);
+    const hd = poseHeading(pose);
     const wrapDeg = (a) => ((a / DEG + 540) % 360) - 180;
     let cue;
     if (gs.phase === 'height') {
@@ -929,10 +1149,12 @@ export class CaptureSession {
 
   // ------------------------------------------------------------------ analysis tick
   _onAnalysis(a, snap) {
-    // While the position is checked or searched for, the camera image is compared with earlier photos
-    // (the background search works in this part's coordinates, as shown).
-    if (this.reloc && this.reloc.mode && snap.raw && snap.intr) this.reloc.addImage(liveImage(a.gray, a.w, a.h, snap.intr, snap.raw));
-    else if (this.reloc && this.reloc.bg && snap.intr) this.reloc.addBgImage(liveImage(a.gray, a.w, a.h, snap.intr, snap.pose));
+    // While the position is checked or searched for, the camera image is compared with earlier photos. (Not one
+    // from before the AR frame moved: its pose is in the old one.)
+    if (this.reloc && this.reloc.wantsImages && snap.raw && snap.intr && snap.arGen === this.reloc.gen && snap.t - (this.lastLiveImage || 0) >= LIVE_IMAGE_INTERVAL) {
+      this.lastLiveImage = snap.t;
+      this.reloc.addImage(liveImage(a.gray, a.w, a.h, snap.intr, snap.raw), snap.t);
+    }
     const A = analyzeImage(a.gray, a.w, a.h);
     const relSharp = this.sharpRef.update(A.sharp, snap.t);
     const q = downsample2(a.gray, a.w, a.h);
@@ -982,6 +1204,7 @@ export class CaptureSession {
     this.live.height = height;
 
     const marking = !!this.boundsDraft;
+    const waiting = !!(this.reloc && this.reloc.holding); // no photos now, and looking around is what's asked for
     const signals = {
       t: snap.t,
       trackState: this.live.trackState,
@@ -995,10 +1218,10 @@ export class CaptureSession {
       clipLo: A.clipLo,
       texture: A.texture,
       spread: A.textureSpread,
-      rotInPlace: this.recording && !this.paused && this.motionWin.rotatingInPlace(this.sixdof),
+      rotInPlace: this.recording && !this.paused && !waiting && this.motionWin.rotatingInPlace(this.sixdof),
       depthMed: this.depthMed,
       orientationChanged: this.orientationChanged,
-      recentGap: snap.t < this.gapUntil,
+      recentGap: !waiting && snap.t < this.gapUntil,
       lensSwitch: snap.t < this.lensUntil,
       exposureJumps: this.expJumps.length,
       heightHint: this.recording && !this.paused ? heightHint(this.pass, height) : null,
@@ -1129,10 +1352,11 @@ export class CaptureSession {
       if (center) ps.sectors.add(Math.floor(((Math.atan2(pos[0] - center[0], -(pos[2] - center[2])) / DEG + 360) % 360) / 30));
       if (pts) this.voxels.integrate(pts, pos);
       if (dg) this.voxels.observeView(snap.pose, snap.intr, dg);
+      if (this.own) integrateFrames(this.own, [meta]);
       if (this.guide) this.guide.onPhoto(snap.pose);
       if (dg) {
-        const key = makeKey(c.gray, c.w, c.h, snap.pose, snap.intr, dg);
-        if (key) this.photoKeys.push({ ...key, id: meta.id, space: this.viewSpace });
+        const key = makeKey(c.gray, c.w, c.h, recPose, snap.intr, dg);
+        if (key) this.photoKeys.push({ ...key, id: meta.id, space: this.space, t: snap.t });
       }
       // A new part's first photos: of what was already covered, so the parts can be joined.
       const ov = this.overlap;
@@ -1322,10 +1546,10 @@ export class CaptureSession {
       const r = this.voxels.renderArrays();
       ov.setVoxels(r.pos, r.qual, this.voxels.size);
     }
-    // While searching for the scan, only show it once there's a plausible guess (it then settles in place).
-    // While a new part is offered the view no longer lines up with it: hidden too.
-    const searching = !!(this.reloc && (this.reloc.mode === 'search' || this.reloc.mode === 'offer'));
-    const showMap = !searching || !!(this.reloc.state && this.reloc.state.preview);
+    // After a loss the scan is hidden until the position is sure again: its return is the sign to carry on. While
+    // searching for it, it's shown once there's a plausible guess (it then settles in place).
+    const searching = !!(this.reloc && this.reloc.mode);
+    const showMap = !searching || !!this.reloc.state.preview;
     ov.visible.voxels = this.settings.overlayVoxels !== false && showMap;
     ov.visible.guide = showMap;
     ov.visible.markers = !searching;

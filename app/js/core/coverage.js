@@ -147,6 +147,11 @@ const DIR_SEP_COS = Math.cos(15 * DEG); // observation directions closer than 15
  *  * Empty space the depth rays passed through is remembered too ("free"), which lets re-alignment
  *    tell a real match from a room that merely has the same shape.
  */
+const KEEP = 24; // depth frames (about 6 s) between two states kept of a voxel
+const PAST = 160; // depth frames (about 40 s) kept whole, to take back what turns out to be misplaced
+/** What depth frames change of a voxel: points (their weight and sums), the side they were seen from, hits and misses. */
+const surface = (v) => ({ n: v.n, sx: v.sx, sy: v.sy, sz: v.sz, vx: v.vx, vy: v.vy, vz: v.vz, hit: v.hit, miss: v.miss });
+
 export class VoxelMap {
   constructor(size = 0.2, maxObsDist = 5) {
     this.size = size;
@@ -157,12 +162,80 @@ export class VoxelMap {
     this.frameId = 0;
     this.bounds = null;
     this.bver = 0;
+    this.keepFrom = 0; // a frame id: how the map was then stays known, however long ago that gets (asOf)
+    this.past = []; // the latest depth frames {id, points, cam} (rewind)
   }
 
   reset() {
     this.vox.clear();
     this.free.clear();
+    this.past = [];
     this.version++;
+  }
+
+  /** A copy to add to without touching this one. */
+  clone() {
+    const c = new VoxelMap(this.size, this.maxObsDist);
+    for (const [k, v] of this.vox) c.vox.set(k, { ...v, dirs: v.dirs.slice() });
+    c.free = new Map(this.free);
+    c.frameId = this.frameId;
+    c.version = this.version;
+    c.bounds = this.bounds;
+    c.bver = this.bver;
+    c.keepFrom = this.keepFrom;
+    return c;
+  }
+
+  /**
+   * The part of the map around `at` as it was after depth frame `id` (or up to 6 s earlier), without anything added
+   * since: what new depth is checked against, because misplaced depth moves the surfaces it lands on.
+   */
+  asOf(id, at, radius = 8) {
+    const c = new VoxelMap(this.size, this.maxObsDist), R = radius / this.size;
+    const cx = at[0] / this.size, cy = at[1] / this.size, cz = at[2] / this.size;
+    for (const [k, v] of this.vox) {
+      if (v.c > id || Math.abs(v.ix - cx) > R || Math.abs(v.iz - cz) > R || Math.abs(v.iy - cy) > R) continue;
+      const was = Math.max(v.f, v.m) <= id ? v : v.p && v.p.last <= id ? v.p : v.o && v.o.last <= id ? v.o : null;
+      if (was) c.vox.set(k, { ix: v.ix, iy: v.iy, iz: v.iz, n: was.n, sx: was.sx, sy: was.sy, sz: was.sz, vx: was.vx, vy: was.vy, vz: was.vz, hit: was.hit, miss: was.miss, dirs: v.dirs, c: v.c, _nn: -1, _nrm: null, _off: 0 });
+    }
+    c.free = this.free;
+    c.frameId = id;
+    c.version = this.version;
+    return c;
+  }
+
+  /**
+   * Back to how the map was after depth frame `id` (as asOf says it was). Returns what that takes out: the depth
+   * frames since then, and the views of photos on surfaces that are gone; null when it's too long ago.
+   */
+  rewind(id) {
+    const first = this.past.findIndex((f) => f.id > id);
+    if (first < 0 || (first === 0 && this.past[0].id > id + 1)) return null;
+    const frames = this.past.splice(first), views = [];
+    for (const [k, v] of this.vox) {
+      if (v.c > id) {
+        if (v.dirs.length) views.push([k, v.dirs, v.kfs]);
+        this.vox.delete(k);
+        continue;
+      }
+      if (Math.max(v.f, v.m) <= id) continue;
+      const was = v.p && v.p.last <= id ? v.p : v.o && v.o.last <= id ? v.o : null;
+      if (was) Object.assign(v, surface(was), { f: was.last, m: was.last, p: null, o: null });
+    }
+    this.version++;
+    return { frames, views };
+  }
+
+  /** Frame `id` is about to change this voxel: keep how it is now, and how it was at least 6 s before that. */
+  _keep(v, id) {
+    const last = Math.max(v.f, v.m);
+    if (!last || last === id) return;
+    const idle = id - last >= KEEP; // untouched since then, so that's also how it was a while ago
+    if (v.p && !idle && id - v.p.at < KEEP) return;
+    const now = { at: id, last, ...surface(v) }, z = this.keepFrom;
+    const was = (s) => s && s.last <= z;
+    v.o = z && last > z && (was(v.p) || was(v.o)) ? (was(v.p) ? v.p : v.o) : idle ? now : v.p;
+    v.p = now;
   }
 
   key(ix, iy, iz) {
@@ -187,17 +260,26 @@ export class VoxelMap {
   integrate(points, camPos, carve = true) {
     const id = ++this.frameId;
     const s = this.size;
+    this.past.push({ id, points, cam: [camPos[0], camPos[1], camPos[2]] });
+    if (this.past.length > PAST && !(this.keepFrom && this.past[0].id > this.keepFrom)) this.past.shift();
     for (let i = 0; i < points.length; i += 3) {
       const x = points[i], y = points[i + 1], z = points[i + 2];
       const ix = Math.floor(x / s), iy = Math.floor(y / s), iz = Math.floor(z / s);
       const k = this.key(ix, iy, iz);
       let v = this.vox.get(k);
       if (!v) {
-        v = { ix, iy, iz, n: 0, sx: 0, sy: 0, sz: 0, hit: 0, miss: 0, f: 0, m: 0, kfs: 0, dirs: [], bv: -1, ib: true, c: id };
+        v = { ix, iy, iz, n: 0, sx: 0, sy: 0, sz: 0, vx: 0, vy: 0, vz: 0, hit: 0, miss: 0, f: 0, m: 0, kfs: 0, dirs: [], bv: -1, ib: true, c: id, p: null, o: null };
         this.vox.set(k, v);
       }
-      v.n++;
-      v.sx += x; v.sy += y; v.sz += z;
+      if (v.f !== id) this._keep(v, id);
+      // Depth from close by counts most: its error grows with the square of the distance (2 to 3 cm at 2 m, a
+      // decimetre at 4 m), and a wall seen from everywhere would end up some 30 cm thick.
+      const dx = camPos[0] - x, dy = camPos[1] - y, dz = camPos[2] - z, d2 = dx * dx + dy * dy + dz * dz;
+      const w = 1 / (1 + (d2 / 3.3) ** 2), u = w / Math.sqrt(d2 || 1);
+      v.n += w;
+      v.sx += w * x; v.sy += w * y; v.sz += w * z;
+      // Which side of it was seen: its other side is another surface.
+      v.vx += u * dx; v.vy += u * dy; v.vz += u * dz;
       if (v.f !== id) {
         v.f = id;
         v.hit++;
@@ -207,6 +289,7 @@ export class VoxelMap {
       const stopBefore = 1.5 * s; // leave the surface itself (and depth noise around it) alone
       const visit = (v) => {
         if (v.f !== id && v.m !== id) {
+          this._keep(v, id);
           v.m = id;
           v.miss++;
         }

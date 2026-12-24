@@ -35,14 +35,15 @@ const SECTIONS = [
   {
     title: 'If tracking is lost or the AR session stops',
     body: `
-<p>Phone AR sometimes loses its place: in the dark, in front of a blank wall, or when the phone goes to sleep and AR has to start again. You don't have to find your place again by hand: the scan carries on in parts, and SplatStation joins them on the PC.</p>
+<p>Phone AR sometimes loses its place: in the dark, in front of a blank wall, at a ceiling, or when the phone goes to sleep and AR has to start again. You don't have to find your place again by hand. The app does, or the scan carries on in parts, and SplatStation joins them on the PC.</p>
 <ul>
-<li><b>Tracking lost or the position jumps:</b> photos pause for a moment while the view is checked against what you already scanned. If it still lines up, you carry on as if nothing happened.</li>
-<li><b>If it doesn't line up:</b> tap <b>Keep scanning (new part)</b>. The scan carries on at once as a new part, with its own coverage map.</li>
-<li><b>First, overlap.</b> A new part starts with a few photos of what you scanned just before tracking was lost (the panel shows those photos and counts to 8). Step back to that spot, keep a corner or the floor in view, and move slowly. These photos are what SplatStation uses to join the parts, so don't skip them unless there's nothing to overlap.</li>
-<li><b>Then carry on</b> as usual. Meanwhile the app keeps looking for your earlier scan in the background. When it recognises the place, the earlier coverage, scan area and path come back on screen. If it never does, nothing is lost: it only affects the map on the phone.</li>
+<li><b>Hold still for a second.</b> A short loss is over as soon as it started, and when AR's position jumps, the app carries on right through it.</li>
+<li><b>If photos still wait, point the phone back at what you scanned last.</b> The screen shows those photos. Look around slowly there, with a wall or furniture in view: photos carry on by themselves as soon as the view matches your scan. A ceiling or a bare floor looks the same everywhere, so the app asks you to tilt away from it.</li>
+<li><b>If nothing matches for about 12 seconds,</b> a new part of the scan starts by itself (or tap <b>New part now</b>). When the app has a good idea where you are, your map, scan area and arrow stay on screen meanwhile.</li>
+<li><b>First, overlap.</b> A new part starts with a few photos of what you scanned just before tracking was lost (the panel shows those photos and counts to 8). Step back to that spot, keep a corner or the floor in view, and move slowly. These photos are what SplatStation uses to join the parts, so take them unless there's nothing to overlap.</li>
+<li><b>Then carry on</b> as usual. Meanwhile the app keeps looking for your earlier scan in the background. When it recognises the place, the earlier coverage, scan area and path are back on screen. <b>Show me on the map</b> helps it along: tap where you are. If it never finds it, nothing is lost: it only affects the map on the phone.</li>
 <li><b>Coming back later</b> (screen off, app closed, another day): open the capture and tap <b>Capture more → Continue in AR</b>. That session is a new part too: stand near one of the photos shown, aim the same way, and take its first photos there.</li>
-<li><b>Find my place</b> (on the new-part panel) and <b>Align</b> (left) still search for where you are while photos wait, if you'd rather line it up on the phone.</li>
+<li><b>Align</b> (left) still searches for where you are while photos wait, if you'd rather line it up on the phone.</li>
 <li>When exporting, the parts are listed under <b>Parts</b>. Keep them all: SplatStation puts them into one splat, in the coordinates of the part with the most photos.</li>
 </ul>`,
   },

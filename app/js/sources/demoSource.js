@@ -7,7 +7,7 @@ import { BitmapImage } from './frameImage.js';
 import { rgbaToGray } from '../core/analyzer.js';
 import { Overlay3D } from '../capture/overlay3d.js';
 import { DEG, clamp, poseLookDir, mat4InvertRigid, mat4Mul, rotationDelta, transformPoint, v3 } from '../core/math.js';
-import { xfPose, xfCompose, xfApply, xfApplyDir } from '../core/align.js';
+import { xfPose, xfCompose, xfApply, xfApplyDir, xfFromPoses } from '../core/align.js';
 
 // Same geometry as the Pixel's ARCore camera image: 860 x 1920, 70° along the long side (35° across).
 const HFOV = 70;
@@ -53,6 +53,12 @@ export class DemoSource {
   simulateLoss(sec = 2, dist = 0.5, yawDeg = 10) {
     this.lostUntil = (this.simT || performance.now() / 1000) + sec;
     this.simulateJump(dist, yawDeg);
+  }
+
+  /** The same, but AR comes back at its last pose without knowing how the phone moved meanwhile (ARCore often does). */
+  simulateBlindLoss(sec = 2) {
+    this.lostUntil = (this.simT || performance.now() / 1000) + sec;
+    this.blindFrom = this.prevPose;
   }
 
   async start({ onFrame, onEnd }) {
@@ -119,6 +125,7 @@ export class DemoSource {
       if (e.key.toLowerCase() === 't') this.tourSpeed = this.tourSpeed ? 0 : 1;
       if (e.key.toLowerCase() === 'j' && this.tracking === '6dof') this.simulateJump();
       if (e.key.toLowerCase() === 'l' && this.tracking === '6dof') this.simulateLoss();
+      if (e.key.toLowerCase() === 'k' && this.tracking === '6dof') this.simulateBlindLoss();
     };
     this._ku = (e) => this.keys.delete(e.key.toLowerCase());
     window.addEventListener('keydown', this._kd);
@@ -230,11 +237,11 @@ export class DemoSource {
     pos[1] = seg.y;
     // Smoothly approach the target pose (no teleports between segments).
     const a = 1 - Math.exp(-dt * 2.5);
-    const next = v3.add(this.pos, v3.scale(v3.sub(pos, this.pos), a));
-    this._walk(next[0], next[2]);
-    this.pos[1] = next[1];
+    const d = v3.sub(pos, this.pos), k = Math.min(a, (0.8 * dt) / Math.max(1e-6, Math.hypot(...d))); // at a walk, from wherever it is
+    this._walk(this.pos[0] + d[0] * k, this.pos[2] + d[2] * k);
+    this.pos[1] += d[1] * k;
     let dy = ((look - this.yaw + 540) % 360) - 180;
-    this.yaw += dy * a;
+    this.yaw += clamp(dy * a, -45 * dt, 45 * dt);
     this.pitch += (seg.pitch - this.pitch) * a;
   }
 
@@ -258,6 +265,18 @@ export class DemoSource {
 
   /** Auto-tour that follows the capture guide: walk towards its target and aim where it says. */
   _follow(dt, tgt) {
+    if (!tgt.pos) {
+      this.lookT = tgt.look ? (this.lookT || 0) + dt : 0;
+      if (!tgt.look) return;
+      this.yaw += 16 * Math.cos(this.lookT * 0.6) * dt;
+      this.pitch += clamp((-8 - this.pitch) * 1.5, -40, 40) * dt; // "Tilt down" from the ceiling
+      return;
+    }
+    // The target is where the app shows it, and AR may have moved its coordinates: from the phone, it's the same.
+    if (this.shownPose) {
+      const M = xfFromPoses(this.prevPose, this.shownPose);
+      tgt = { pos: xfApply(M, tgt.pos), aim: xfApplyDir(M, tgt.aim) };
+    }
     // Like a person: walk slower while turning a lot.
     const want = Math.atan2(tgt.aim[0], -tgt.aim[2]) / DEG;
     const err = Math.abs(((want - this.yaw + 540) % 360) - 180);
@@ -302,8 +321,12 @@ export class DemoSource {
     this.octx.drawImage(this.glCanvas, 0, 0);
     this.octx.filter = 'none';
 
-    const S = this.tracking === '6dof' ? this.sessionXf : null;
     const lost = now < this.lostUntil;
+    if (!lost && this.blindFrom) {
+      this.sessionXf = xfFromPoses(this.sessionXf ? xfPose(this.sessionXf, this.blindFrom) : this.blindFrom, truePose);
+      this.blindFrom = null;
+    }
+    const S = this.tracking === '6dof' ? this.sessionXf : null;
     const pose = this.tracking === '6dof' ? (S ? xfPose(S, truePose) : truePose.slice()) : poseLookDir([0, 0, 0], fwd);
     // Depth is ray cast in the room's coordinates, then moved into the reported pose's coordinates at
     // the moment it's asked for (the app may have moved the pose to line it up with the scan).
@@ -377,6 +400,7 @@ export class DemoSource {
     } catch (e) {
       console.error(e);
     }
+    this.shownPose = lost ? null : pose; // as the app has put it in place
 
     const dpr = Math.min(2, window.devicePixelRatio || 1);
     const cw = Math.round(rect.width * dpr), ch = Math.round(rect.height * dpr);
@@ -391,7 +415,8 @@ export class DemoSource {
     if (this.frameNo % 4 === 0) {
       this.overlay.setOcclusion(this.tracking === '6dof' ? depthImage(truePose, map.displayIntr, 32, 24, 0.1, 20, false) : null, 32, 24);
     }
-    this.overlay.draw(mat4InvertRigid(pose), map.proj, [0, 0, cw, ch], now);
+    // Without a position AR can't draw anything in place either.
+    if (!lost) this.overlay.draw(mat4InvertRigid(pose), map.proj, [0, 0, cw, ch], now);
   }
 }
 

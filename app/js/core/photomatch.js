@@ -6,6 +6,8 @@
 // points, each with its 3D position from the photo's depth image. A guess for the live camera's pose
 // is scored by projecting a nearby key's points into the live camera image and correlating the
 // brightness there (normalised, so exposure changes don't matter).
+// Where to look at all is told by a copy of the photo so tiny that only its big shapes are left: the
+// earlier photo that looks most like what the camera sees now was taken about there (lookAlikes).
 
 import { transformPoint, posePosition, poseForward } from './math.js';
 import { unprojectIntr } from './depth.js';
@@ -29,6 +31,7 @@ function blurRadius(w, h) {
 // search in steps), fine settles it to a few centimetres.
 export const COARSE = 1, FINE = 0;
 const LEVELS = [2, 6];
+const TINY = 20; // cells along the long side of a tiny picture
 
 /**
  * Detail at one scale: the image blurred a little minus blurred a lot. The broad layout (bright
@@ -40,6 +43,42 @@ function detail(gray, w, h, level) {
   const a = blurGray(gray, w, h, r), b = blurGray(gray, w, h, 4 * r);
   for (let i = 0; i < a.length; i++) a[i] -= b[i];
   return a;
+}
+
+/** The picture some 20 x 9 cells small. fx: its focal length in cells. */
+function tinyImage(gray, w, h, intr) {
+  const s = TINY / Math.max(w, h), tw = Math.max(4, Math.round(w * s)), th = Math.max(4, Math.round(h * s));
+  const v = new Float32Array(tw * th), n = new Float32Array(tw * th);
+  for (let y = 0; y < h; y++) {
+    const o = Math.min(th - 1, Math.floor((y * th) / h)) * tw;
+    for (let x = 0; x < w; x++) {
+      const k = o + Math.min(tw - 1, Math.floor((x * tw) / w));
+      v[k] += gray[y * w + x];
+      n[k]++;
+    }
+  }
+  for (let k = 0; k < v.length; k++) v[k] /= n[k] || 1;
+  return { v, w: tw, h: th, fx: (intr.fx / intr.w) * tw };
+}
+
+/** Correlation of two tiny pictures where they overlap, when what's at x, y in a is at x + dx, y + dy in b. */
+function alike(a, b, dx, dy) {
+  const { w, h } = a;
+  let n = 0, sa = 0, sb = 0, saa = 0, sbb = 0, sab = 0;
+  for (let y = Math.max(0, -dy); y < Math.min(h, h - dy); y++) {
+    for (let x = Math.max(0, -dx); x < Math.min(w, w - dx); x++) {
+      const p = a.v[y * w + x], q = b.v[(y + dy) * w + x + dx];
+      n++;
+      sa += p;
+      sb += q;
+      saa += p * p;
+      sbb += q * q;
+      sab += p * q;
+    }
+  }
+  if (n < 0.4 * w * h) return -1;
+  const va = saa - (sa * sa) / n, vb = sbb - (sb * sb) / n;
+  return va > n && vb > n ? (sab - (sa * sb) / n) / Math.sqrt(va * vb) : -1;
 }
 
 /** Zero mean, unit variance; null when there's too little contrast to match. */
@@ -93,7 +132,7 @@ function bilinear(img, w, x, y) {
  * @param pose camera-to-world 4x4 of the photo (scan coordinates)
  * @param intr the photo's camera intrinsics (any resolution: only ratios are used)
  * @param dimg {d: planar depth per cell in metres (0 = none), nx, ny} covering the photo
- * @returns {{pts: Float32Array, vals: Float32Array[], n, pos, fwd}|null} vals per scale (FINE,
+ * @returns {{pts: Float32Array, vals: Float32Array[], n, pos, fwd, tiny}|null} vals per scale (FINE,
  *   COARSE); null when too plain or no depth
  */
 export function makeKey(gray, w, h, pose, intr, dimg) {
@@ -138,7 +177,7 @@ export function makeKey(gray, w, h, pose, intr, dimg) {
   if (n < 150) return null;
   const vals = raws.map(normalise);
   if (vals.some((v) => !v)) return null;
-  return { pts: new Float32Array(pts), vals, n, pos: Array.from(posePosition(pose)), fwd: Array.from(poseForward(pose)) };
+  return { pts: new Float32Array(pts), vals, n, pos: Array.from(posePosition(pose)), fwd: Array.from(poseForward(pose)), tiny: tinyImage(gray, w, h, intr) };
 }
 
 /** A live camera image (filtered like the keys when first used). `raw` is its pose in the AR session's own coordinates. */
@@ -187,6 +226,40 @@ export function scoreKey(key, img, pose, stride = 1, level = FINE) {
   // A featureless live view says nothing either way.
   if (vb / n < MIN_STD * MIN_STD * 0.5) return { ncc: 0, n, frac, plain: true };
   return { ncc: cov / Math.sqrt(Math.max(1e-9, va * vb)), n, frac };
+}
+
+/**
+ * The earlier photos that look most like a live image, best first and taken at different places. In ten real scans one
+ * of the best three was taken where the phone stood, within about a metre, 4 times out of 5.
+ * @returns {Array<{pos: number[], heading: number, score: number}>} where the phone would stand, and which way it would
+ *   point (radians, as poseHeading in align.js has it)
+ */
+export function lookAlikes(keys, img, limit = 3) {
+  const live = img.tiny || (img.tiny = tinyImage(img.gray, img.w, img.h, img.intr)), up = Math.asin(Math.max(-1, Math.min(1, -img.raw[9])));
+  const reach = Math.round(live.w * 0.3), found = [];
+  for (const k of keys) {
+    const t = k.tiny;
+    if (!t || t.w !== live.w || t.h !== live.h) continue;
+    // How far either one points up is known, so only turns to the side are tried (and a cell up or down).
+    const tilt = up - Math.asin(Math.max(-1, Math.min(1, k.fwd[1])));
+    if (Math.abs(tilt) > 0.44) continue;
+    const dy = Math.round(-Math.tan(tilt) * live.fx);
+    let score = -1, side = 0;
+    for (const e of [0, 1, -1]) {
+      for (let dx = -reach; dx <= reach; dx += e ? 2 : 1) {
+        const v = alike(live, t, dx, dy + e);
+        if (v > score) (score = v), (side = dx);
+      }
+    }
+    if (score > 0.3) found.push({ pos: k.pos, heading: Math.atan2(k.fwd[0], k.fwd[2]) - Math.atan(side / live.fx), score });
+  }
+  found.sort((a, b) => b.score - a.score);
+  const out = [];
+  for (const f of found) {
+    if (out.length >= limit) break;
+    if (out.every((o) => Math.hypot(o.pos[0] - f.pos[0], o.pos[2] - f.pos[2]) > 0.6 || Math.cos(o.heading - f.heading) < 0.94)) out.push(f);
+  }
+  return out;
 }
 
 /** Keys that could see what a camera at `pose` sees: nearby and facing about the same way. */

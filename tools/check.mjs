@@ -1420,48 +1420,630 @@ const { wallAngleFactor } = await import('../app/js/core/guide.js');
 const { segmentPairs, fitPart, movePose, colmapQt, addToModel } = await import('../station/lib/colmap.mjs');
 const { scanParts } = await import('../station/lib/pipeline.mjs');
 
-test('scan in parts: a loss that doesn\'t line up offers a new part at once, and the earlier map is found in the background', () => {
-  const vm = practiceMap();
-  let photos = 30;
-  const stub = { voxels: vm, bounds: null, recording: true, paused: false, photoKeys: [], space: 100, viewSpace: 100, lastT: 0, partPhotos: () => photos };
-  const R = new Relocalizer(stub);
-  let t = 0;
-  const seen = [];
-  const step = (f) => {
-    const fi = { pose: f ? Float32Array.from(f.pose) : null, trackState: f ? 'ok' : 'lost' };
-    const raw = f ? R.apply(fi) : null;
-    R.frame(fi, raw, t, 0.25);
-    if (f) R.addDepth({ xyz: xfPoints(R.xf, f.pts), d: f.d, nx: f.nx, ny: f.ny }, raw, INTR_AR, t);
-    const ev = R.tick(t);
-    if (ev) seen.push(ev.type);
-    t += 0.25;
-    stub.lastT = t;
-    return ev;
-  };
-  for (const f of lookAround(XF_ID, [0.5, 0.8], 30, 8)) step(f);
-  assert.equal(R.mode, null, 'tracking fine: nothing to do');
-  for (let k = 0; k < 4; k++) step(null);
-  // Back in other AR coordinates (ARCore started over): turned 40° and 1.4 m away.
-  const S = xf(40 * DEG, [1.2, 0.1, -0.7]);
-  const back = t;
-  for (const f of lookAround(S, [0.5, 0.8], 30, 24)) if (R.mode !== 'offer') step(f);
-  assert.equal(R.mode, 'offer', `a new part is offered (${seen.join(', ')})`);
-  assert.ok(t - back <= 5 && !seen.includes('searching'), `at once, without searching first (${(t - back).toFixed(2)} s)`);
-  assert.ok(R.holding, 'photos wait only while it is offered');
-  // "Keep scanning (new part)": a fresh map, and the earlier one searched for in the background.
-  R.newPart();
-  photos = 0;
-  stub.voxels = new VoxelMap(0.2, 7);
-  R.watch({ voxels: vm, space: 100, floorY: 0 }, t);
-  assert.ok(!R.holding, 'photos carry on meanwhile');
-  let linked = null;
-  for (const [p, look] of [[[0.5, 0.8], 60], [[-1.5, -1], 200], [[2, -0.5], 100], [[0.6, 0.6], 150], [[-1.2, 0.9], 300]]) {
-    for (const f of lookAround(S, p, look, 10)) if (!linked) linked = step(f);
-    assert.ok(!R.holding, 'never blocking');
+// ---- Tracking trouble: jumps, losses and drift, with the relocalizer driven the way the app does it.
+const { CaptureSession } = await import('../app/js/capture/session.js');
+const { poseHeading, poolLive, xfCompose, xfFromPoses, putRight, fitStats, sureOf, xfApply, photoScore, fitsWell } = await import('../app/js/core/align.js');
+const { lookAlikes } = await import('../app/js/core/photomatch.js');
+/**
+ * A depth grid as rough as a phone's: the error grows with the square of the distance (`amt` is its share of 2 m, at
+ * 2 m), in patches a few hand's breadths wide, with some grain on top.
+ */
+function roughDepth(g, pose, amt) {
+  const xyz = new Float32Array(g.xyz), n = xyz.length / 3, cam = [pose[12], pose[13], pose[14]];
+  const gauss = () => Math.sqrt(-2 * Math.log(1 - Math.random())) * Math.cos(2 * Math.PI * Math.random()), patch = Array.from({ length: 12 }, gauss);
+  for (let i = 0; i < n; i++) {
+    const v = [0, 1, 2].map((k) => xyz[3 * i + k] - cam[k]), e = 1 + amt * (Math.hypot(...v) / 2) * (patch[Math.floor((3 * i) / n) * 4 + Math.floor(((i % g.nx) / g.nx) * 4)] + 0.4 * gauss());
+    for (let k = 0; k < 3; k++) xyz[3 * i + k] = cam[k] + v[k] * e;
   }
-  assert.ok(linked && linked.type === 'partsLinked', `found the earlier map (${R.bg ? `${R.bg.status} ${R.bg.tries} tries` : seen.join(', ')})`);
-  const d = xfDelta(linked.xf, S, [0.5, 1.3, 0.8]);
+  return { ...g, xyz };
+}
+/** The practice room (or the hallway) scanned with depth that rough. */
+function roughMap(amt) {
+  const vm = new VoxelMap(0.2, 7), N = 120;
+  for (let k = 0; k < N; k++) {
+    const a = (k / N) * Math.PI * 2;
+    for (const [p, d] of [[[Math.cos(a) * 2.6, 1.4, Math.sin(a) * 2.2], [-Math.cos(a), -0.15, -Math.sin(a)]], [[Math.cos(a) * 1.9, 1.4, Math.sin(a) * 1.6], [Math.cos(a), -0.1, Math.sin(a)]]]) {
+      const pose = poseLookDir(p, d);
+      vm.integrate(roughDepth(depthGrid(pose, INTR_AR, 24, 18, 0.25, 8), pose, amt).xyz, p);
+    }
+  }
+  return vm;
+}
+/** A phone in a hand (it shakes a little) at p, facing `look` degrees and `pitch` up or down. */
+const heldAt = (p, look, pitch, t) => {
+  const h = (look + 0.4 * Math.sin(t * 5)) * DEG, c = Math.cos(pitch * DEG);
+  return poseLookDir([p[0] + 0.004 * Math.sin(t * 7), 1.4 + 0.004 * Math.sin(t * 6), p[1]], [Math.sin(h) * c, Math.sin(pitch * DEG), -Math.cos(h) * c]);
+};
+const ramp = (t, t0, t1) => Math.max(0, Math.min(1, (t - t0) / (t1 - t0)));
+/**
+ * The phone's real pose is truth(t); the AR session reports it in coordinates that ar(t) takes to the map's (XF_ID:
+ * they're the same), or has lost it (null). `rough`: see roughDepth; `moved(depth, pose, t)`: changes what's in view; `image(pose)`: the camera picture. Returns what the relocalizer said and how far off the pose shown was.
+ */
+function tracked({ vm, truth, ar, seconds, stub = {}, R = null, from = 0, rough = 0, moved = null, image = null, until = () => false }) {
+  const s = R ? R.s : { voxels: vm, bounds: null, recording: true, paused: false, photoKeys: [], space: 100, viewSpace: 100, lastT: 0, partPhotos: () => 30, capture: { device: { depthRough: rough ? undefined : 0 } }, ...stub };
+  if (!R) {
+    R = new Relocalizer(s);
+    R.mapUpdated(-20); // the map has been there for a while
+  }
+  const events = [], off = [];
+  let lastDepth = -1, lastImage = -1;
+  for (let i = 0; i / 30 < seconds; i++) {
+    const t = from + i / 30, P = truth(t), S = ar(t);
+    const fi = { pose: S ? Float32Array.from(xfPose(xfInverse(S), P)) : null, trackState: S ? 'ok' : 'lost' };
+    s.lastT = t;
+    const raw = S ? R.apply(fi) : null;
+    R.frame(fi, raw, t);
+    if (!S) continue;
+    if (t - lastDepth >= (R.holding ? 0.2 : 0.25)) {
+      lastDepth = t;
+      let g = depthGrid(P, INTR_AR, R.holding ? 32 : 24, R.holding ? 24 : 18, 0.25, 6);
+      if (moved) moved(g, P, t);
+      if (rough) g = roughDepth(g, P, rough);
+      const xyz = xfPoints(xfCompose(R.shown, xfInverse(S)), g.xyz);
+      if (!R.holding) {
+        s.voxels.integrate(xyz, [fi.pose[12], fi.pose[13], fi.pose[14]]);
+        R.mapUpdated(t);
+      }
+      R.addDepth({ xyz, d: g.d, nx: g.nx, ny: g.ny }, raw, INTR_AR, t);
+    }
+    if (image && R.wantsImages && t - lastImage > 0.4) {
+      lastImage = t;
+      const im = image(P);
+      R.addImage(liveImage(im.gray, im.w, im.h, INTR_AR, raw), t);
+    }
+    const ev = R.tick(t);
+    if (ev) events.push({ t, ...ev });
+    const e = xfDelta(R.shown, S, [P[12], P[13], P[14]]);
+    off.push({ t, dist: e.dist, yaw: e.yaw, hold: R.holding });
+    if (until(ev, R)) break;
+  }
+  const end = off[off.length - 1];
+  return { R, s, events, off, end, said: events.map((e) => e.type).join(', '), left: `${(100 * end.dist).toFixed(1)} cm, ${end.yaw.toFixed(1)}° off` };
+}
+
+test('heading: which way the phone faces holds for one looking straight up or down as well', () => {
+  for (const yaw of [0, 40, 170, -100]) {
+    for (const pitch of [-89, -75, -30, 0, 30, 75, 89]) {
+      const c = Math.cos(pitch * DEG), pose = poseLookDir([0, 1.4, 0], [Math.sin(yaw * DEG) * c, Math.sin(pitch * DEG), Math.cos(yaw * DEG) * c]);
+      const e = ((poseHeading(pose) / DEG - yaw + 540) % 360) - 180;
+      assert.ok(Math.abs(e) < 1, `facing ${yaw}°, tilted ${pitch}°: ${e.toFixed(0)}° off`);
+    }
+  }
+});
+
+test('tracking: when the AR coordinates jump, and when they hop back, nothing on screen moves and nothing stops', () => {
+  const J = xf(6 * DEG, [0.4, 0.02, -0.3]);
+  const r = tracked({ vm: practiceMap(), seconds: 9, truth: (t) => heldAt([-1.4 + 0.25 * t, 1.6], 20 + 4 * t, -10, t), ar: (t) => (t < 2 || t > 5 ? XF_ID : J) });
+  const worst = Math.max(...r.off.map((o) => o.dist));
+  assert.ok(worst < 0.03 && r.off.every((o) => o.yaw < 0.6), `never more than ${(100 * worst).toFixed(1)} cm off`);
+  assert.ok(!r.events.length && r.off.every((o) => !o.hold), 'and photos never waited');
+  assert.equal(r.R.log.filter((l) => l.kind === 'carried').length, 2, 'both jumps are in the record');
+});
+
+test('tracking: held still through a loss, photos carry on within a second', () => {
+  const r = tracked({ vm: practiceMap(), seconds: 6, truth: (t) => heldAt([0.5, 1.7], 30, -10, t), ar: (t) => (t > 2 && t < 3.5 ? null : XF_ID) });
+  assert.equal(r.said, 'trackingBack');
+  assert.ok(r.events[0].t < 4.5 && r.end.dist < 0.01, `${(r.events[0].t - 3.5).toFixed(1)} s after it, ${r.left}`);
+});
+
+test('tracking: lost while the phone moves on, and ARCore goes on from its last pose: the place is found, not taken on trust', () => {
+  for (const [dx, turn, lost] of [[0.35, 35, 3], [-0.6, -40, 4]]) {
+    const t1 = 2 + lost, truth = (t) => heldAt([0.5 + dx * ramp(t, 2, t1), 1.7], 30 + turn * ramp(t, 2, t1) + 18 * Math.sin(Math.max(0, t - t1 - 2)), -10, t);
+    const S = xfFromPoses(truth(t1), truth(2)); // it knows nothing of the way the phone went meanwhile
+    const r = tracked({ vm: practiceMap(), seconds: t1 + 12, truth, ar: (t) => (t < 2 ? XF_ID : t < t1 ? null : S), until: (ev) => !!ev });
+    assert.equal(r.said, 'corrected', `moved ${dx} m, turned ${turn}°`);
+    assert.ok(r.end.dist < 0.12 && r.end.yaw < 2, `${r.left}, ${(r.end.t - t1).toFixed(1)} s after it`);
+  }
+});
+
+test('tracking: a ceiling settles nothing after a loss; a wall in view does. A blink of tracking there costs nothing', () => {
+  // Looking up, turned by 40° while tracking was gone, ARCore back at its last pose; level again 7 s later.
+  const truth = (t) => heldAt([-1.4, 1.6], 20 + 40 * ramp(t, 2, 5) + 12 * Math.sin(Math.max(0, t - 13)), 78 - 88 * ramp(t, 12, 13), t);
+  const S = xfFromPoses(truth(5), truth(2));
+  const r = tracked({ vm: practiceMap(), seconds: 22, truth, ar: (t) => (t < 2 ? XF_ID : t < 5 ? null : S), until: (ev) => !!ev });
+  assert.ok(r.off.filter((o) => o.t > 5 && o.t < 12).every((o) => o.hold), 'photos wait while only the ceiling is in view');
+  assert.ok(r.end.t > 13 && Math.abs(r.R.log[0].deg - 40) < 2 && r.end.dist < 0.12 && r.end.yaw < 2, `then the 40° are put right (${r.said}, ${JSON.stringify(r.R.log)}, ${r.left})`);
+  // Half a second without tracking while the phone turns on, looking up all along; the AR coordinates are still right.
+  const up = (t) => heldAt([0.5, 1.7], 30 + 15 * ramp(t, 2, 2.6), 78, t);
+  const b = tracked({ vm: practiceMap(), seconds: 6, truth: up, ar: (t) => (t > 2 && t < 2.6 ? null : XF_ID) });
+  assert.ok(b.said === 'trackingBack' && b.events[0].t < 3.8 && b.end.dist < 0.01, `${b.said}, ${b.left}`);
+});
+
+test('scan in parts: a view that fits nowhere starts a new part by itself, and the earlier map is found in the background', () => {
+  const vm = practiceMap();
+  // Back in other AR coordinates (ARCore started over), with nothing but the ceiling in view.
+  const S = xf(40 * DEG, [1.2, 0.1, -0.7]);
+  // Along the walls, aimed across the room.
+  const at = (a, pitch, t) => heldAt([2.6 * Math.cos(a), 2.2 * Math.sin(a)], Math.atan2(-Math.cos(a), Math.sin(a)) / DEG, pitch, t);
+  const lost = tracked({ vm, seconds: 24, truth: (t) => at(0.4, t < 2 ? -10 : 80, t), ar: (t) => (t < 2 ? XF_ID : t < 4 ? null : S), until: (ev) => !!ev });
+  const gone = lost.events[0], R = lost.R;
+  assert.equal(lost.said, 'gaveUp');
+  assert.ok(gone.t - 4 >= 11.9 && gone.t - 4 <= 16.2 && !gone.guess, `after ${(gone.t - 4).toFixed(1)} s, with no guess at the place (${JSON.stringify(gone.guess)})`);
+  assert.ok(!lost.off.some((o) => o.t < 2 && o.hold), 'tracking fine: photos never waited');
+  // What the session does then: a fresh map, and the earlier one searched for in the background.
+  R.newPart();
+  lost.s.partPhotos = () => 0;
+  lost.s.voxels = new VoxelMap(0.2, 7);
+  R.watch({ voxels: vm, space: 100, floorY: 0 }, gone.t);
+  const t0 = gone.t + 1 / 30, walk = (t) => at(0.4 + 0.18 * Math.max(0, t - t0 - 1), 80 - 90 * ramp(t, t0, t0 + 1), t);
+  const next = tracked({ R, from: t0, seconds: 32, truth: walk, ar: () => S, until: (ev) => !!ev && ev.type === 'partsLinked' });
+  assert.ok(next.off.every((o) => !o.hold), 'photos carry on meanwhile');
+  const link = next.events.find((e) => e.type === 'partsLinked');
+  assert.ok(link, `found the earlier map (${R.bg ? `${R.bg.status} ${R.bg.tries} tries` : next.said})`);
+  const d = xfDelta(link.xf, S, [0.5, 1.3, 0.8]);
   assert.ok(d.dist < 0.1 && d.yaw < 2, `lined up within 10 cm / 2° (${d.dist.toFixed(3)} m, ${d.yaw.toFixed(2)}°)`);
+});
+
+test('tracking: a pose that slides off is put right against the older map; one that is right is left alone', () => {
+  const truth = (t) => heldAt([-1.4 + 0.15 * Math.min(t, 20), 1.6], 10 + 6 * Math.min(t, 24), -10, t);
+  const fine = tracked({ vm: practiceMap(), seconds: 27, truth, ar: () => XF_ID });
+  assert.ok(!fine.R.log.length && fine.end.dist === 0, 'nothing to put right');
+  // 30 cm and 5° within half a second: too slow for a jump, and the map gets its depth in the wrong place meanwhile.
+  const slid = xf(5 * DEG, [0.22, 0, -0.2]);
+  const S = (t) => { const k = ramp(t, 7, 7.5); return { yaw: slid.yaw * k, t: slid.t.map((v) => v * k) }; };
+  const r = tracked({ vm: practiceMap(), seconds: 27, truth, ar: S });
+  assert.ok(Math.max(...r.off.map((o) => o.dist)) > 0.2, 'it did slide');
+  assert.ok(r.end.dist < 0.13 && r.end.yaw < 2 && r.off.every((o) => !o.hold), `${r.left}, without photos waiting`);
+  const walls = ({ s }) => [...s.voxels.vox.values()].filter((v) => VoxelMap.isSolid(v)).length;
+  assert.ok(walls(r) < walls(fine) + 150, `and without a second wall: ${walls(r)} pieces, ${walls(fine)} had it never slid`);
+});
+
+test('map: depth mapped out of place moves where it belongs once that is known, and leaves no second wall', () => {
+  const S = xf(4 * DEG, [0.25, 0, -0.18]), right = practiceMap(), vm = right.clone(), id = vm.frameId;
+  for (let k = 0; k < 40; k++) {
+    const pose = heldAt([-1.4 + 0.05 * k, 1.6], 10 + 3 * k, -10, k / 4), g = depthGrid(pose, INTR_AR, 24, 18, 0.25, 6), p = [pose[12], pose[13], pose[14]];
+    if (k === 24) vm.keepFrom = id; // the view was seen not to fit: how the map was before stays known
+    right.integrate(g.xyz, p);
+    if (k < 16) vm.integrate(g.xyz, p); // still in place
+    else vm.integrate(xfPoints(S, g.xyz), xfPoints(S, new Float32Array(p)));
+  }
+  const walls = (m) => new Set([...m.vox].filter(([, v]) => VoxelMap.isSolid(v)).map(([k]) => k)), want = walls(right);
+  const extra = () => [...walls(vm)].filter((k) => !want.has(k)).length;
+  const before = extra(), at = putRight(vm, id, xfInverse(S)), have = walls(vm), missing = [...want].filter((k) => !have.has(k)).length;
+  assert.ok(before > 300 && extra() < 60 && missing < 60, `${before} pieces of wall that aren't there, ${extra()} after it, ${missing} of ${want.size} missing`);
+  assert.ok(Math.abs(at.from - 16) <= 2 && at.of === 40, `it slipped at depth frame 16 (${at.from})`);
+});
+
+test('tracking: with depth as rough as a phone\'s, tracking that is fine is left alone, and the place is found after a loss', () => {
+  const vm = roughMap(0.012), path = (t) => [1.2 - 0.1 * Math.min(t, 14), 1.5], look = (t) => 160 + 50 * Math.sin(t * 0.35);
+  const fine = tracked({ vm: vm.clone(), seconds: 40, rough: 0.012, truth: (t) => heldAt([1.6 * Math.cos(t * 0.1), 1.3 * Math.sin(t * 0.1)], look(t) + 6 * t, -12, t), ar: () => XF_ID });
+  assert.ok(!fine.R.log.length && fine.R.misses === 0 && fine.end.dist === 0, `left alone (${JSON.stringify(fine.R.log)})`);
+  assert.ok(fine.R.rough > 0.001 && fine.R.rough < 0.015, `and it learns how rough the depth is (${(1000 * fine.R.rough).toFixed(1)} mm at 1 m)`);
+  const t0 = 12, t1 = 15, truth = (t) => heldAt([path(t0)[0] + 0.3 * ramp(t, t0, t1) - 0.1 * Math.min(t, t0) + 0.1 * t0, 1.5], (t < t0 ? look(t) : look(t0) - 30 * ramp(t, t0, t1) + 20 * Math.sin(Math.max(0, t - t1 - 1))), -12, t);
+  const S = xfFromPoses(truth(t1), truth(t0));
+  const r = tracked({ vm, seconds: 32, rough: 0.012, truth, ar: (t) => (t < t0 ? XF_ID : t < t1 ? null : S), until: (ev) => !!ev });
+  assert.equal(r.said, 'corrected');
+  assert.ok(r.end.dist < 0.2 && r.end.yaw < 3, `${r.left}, ${(r.end.t - t1).toFixed(1)} s after it`);
+});
+
+test('scan in parts: a new part shown on the earlier map at a wrong guess is taken off it; at a right one it stays', () => {
+  const walls = (t) => heldAt([0.5 + 0.1 * Math.sin(t), 1.2], 20 + 25 * Math.sin(t * 0.4), -8, t);
+  for (const [guess, right] of [[xf(3 * DEG, [0.1, 0, 0.05]), true], [xf(90 * DEG, [-2, 0, -1]), false]]) {
+    const own = new VoxelMap(0.2, 7), home = practiceMap(), s = { voxels: home, own, photoKeys: [], bounds: null, recording: true, paused: false, space: 200, viewSpace: 100, lastT: 0, partPhotos: () => 9 };
+    const R = new Relocalizer(s);
+    R.view = guess;
+    R.watch({ voxels: practiceMap(), space: 100, floorY: 0 }, 0);
+    R.bg.lastSolve = 1e9; // only the check on the guess, not the search
+    const seen = [];
+    for (let k = 0; k < 60; k++) {
+      const t = k * 0.25, P = walls(t), g = depthGrid(P, INTR_AR, 24, 18, 0.25, 6);
+      s.lastT = t;
+      R.addDepth({ xyz: xfPoints(R.shown, g.xyz), d: g.d, nx: g.nx, ny: g.ny }, P, INTR_AR, t);
+      const ev = R._tickBg(t);
+      if (ev) seen.push(ev.type);
+    }
+    assert.equal(seen.length > 0, !right, `${right ? 'right' : 'wrong'} guess: ${seen.join(', ') || 'stays'}`);
+  }
+});
+
+test('floor: walls without the floor in view, or a ceiling on its own, aren\'t taken for one', () => {
+  const live = (pitch, look = 90, p = [0.5, 1.7]) => poolLive([0, 1, 2, 3].map((k) => { const pose = heldAt(p, look + k, pitch, k), g = depthGrid(pose, INTR_AR, 32, 24, 0.25, 8); return { pts: g.xyz, pose }; })).floorY;
+  assert.equal(live(80), null, 'ceiling');
+  assert.equal(live(12, 180, [0.5, 2.2]), null, 'wall');
+  assert.ok(Math.abs(live(-30)) < 0.05, `the floor itself (${live(-30)})`);
+});
+
+test('scan in parts: the photos to point the phone back at show a wall, and a view of just the ceiling asks to tilt down', () => {
+  const say = (pitch) => CaptureSession.prototype._steep.call({ fovV: 60 }, heldAt([0, 0], 30, pitch, 0));
+  assert.deepEqual([-80, -20, 0, 30, 70].map(say), [-1, 0, 0, 0, 1]);
+  const frames = [-10, 0, -5, 80, 75, 85].map((pitch, k) => ({ id: `f${k}`, tracked: true, space: 100, pose: heldAt([0, k * 0.3], 0, pitch, 0) }));
+  const s = Object.assign(Object.create(CaptureSession.prototype), { frames, capture: {}, space: 100, fovV: 60, overlap: null });
+  assert.deepEqual(s.placePhotos(), ['f0', 'f1', 'f2'], 'the last photos of the walls, not the ones of the ceiling after them');
+});
+
+test('tracking: in a hallway, where the walls fit anywhere, the photos find the place after a loss, and nothing is taken for it without them', () => {
+  const { vm, keys } = hallScan();
+  // Facing the doors, 1.5 m on by the time ARCore is back, which goes on from its last pose. Then the phone looks around.
+  const truth = (t) => heldAt([-0.45, 4.2 - 1.5 * ramp(t, 2, 7) - 0.1 * Math.sin(Math.max(0, t - 8))], 65 + 16 * Math.sin(Math.max(0, t - 8)), -8, t);
+  const S = xfFromPoses(truth(7), truth(2)), stub = (k) => ({ photoKeys: k.map((x) => ({ ...x, space: 100, t: -20 })) });
+  const lose = (k, image) => tracked({ vm: vm.clone(), stub: stub(k), image, seconds: 24, truth, ar: (t) => (t < 2 ? XF_ID : t < 7 ? null : S), until: (ev) => !!ev });
+  const seen = lose(keys, (P) => ({ gray: hallImage(P), w: W_IMG, h: H_IMG })), blind = lose([], null);
+  // Gone for a moment while walking along it, and back at its last pose: without photos, ARCore's word isn't enough.
+  const walk = (t) => heldAt([-0.45, 4.2 - 0.5 * Math.min(t, 3.2)], 65 + 10 * Math.sin(Math.max(0, t - 5)), -8, t), W = xfFromPoses(walk(2.9), walk(2));
+  const on = tracked({ vm: vm.clone(), seconds: 9, truth: walk, ar: (t) => (t < 2 ? XF_ID : t < 2.9 ? null : W), until: (ev) => !!ev });
+  setScene('room');
+  assert.ok(seen.said === 'corrected' && seen.end.dist < 0.12 && seen.end.yaw < 2, `with photos: ${seen.said}, ${seen.left}, ${(seen.end.t - 7).toFixed(1)} s after it`);
+  assert.ok(blind.said === 'gaveUp' || blind.end.dist < 0.15, `without: ${blind.said}, ${blind.left}`);
+  assert.ok(!on.said || on.end.dist < 0.15, `walking on: ${on.said}, ${on.left}`);
+});
+
+test('map: the back of a thing is another surface than its front, however close the two are', () => {
+  // A cupboard 25 cm deep, standing free in the room, mapped from the front. Then the phone walks round it.
+  const front = [], back = [];
+  for (let x = -0.8; x <= 0.8; x += 0.05) for (let y = 0.1; y <= 1.8; y += 0.05) front.push(x, y, -1.7), back.push(x, y, -1.95);
+  const vm = practiceMap();
+  for (let i = 0; i < 6; i++) vm.integrate(new Float32Array(front), [0.1 * i, 1.4, -0.2]);
+  const cam = [0, 1.4, -2.9], pose = poseLookDir(cam, [0, -0.1, 1]), pts = new Float32Array(back), dirs = new Float32Array(back.length);
+  for (let i = 0; i < pts.length; i += 3) {
+    const d = [cam[0] - pts[i], cam[1] - pts[i + 1], cam[2] - pts[i + 2]], L = Math.hypot(...d);
+    for (let k = 0; k < 3; k++) dirs[i + k] = d[k] / L;
+  }
+  const seen = fitStats(vm, pts, XF_ID, null, dirs), blind = fitStats(vm, pts, XF_ID, null);
+  assert.ok(blind.matched > 0.9 * blind.n && seen.matched < 0.1 * seen.n, `${seen.matched} of ${seen.n} points of the back match the front (${blind.matched} when nobody asks from where)`);
+  // With depth as rough as a phone's, the walls behind it don't hold the view in place: the cupboard alone would move it.
+  const g = roughDepth(depthGrid(pose, INTR_AR, 32, 24, 0.25, 6), pose, 0.01), all = new Float32Array([...g.xyz, ...back]);
+  const r = checkAlignment(vm, [{ pts: all, pose, intr: INTR_AR, d: g.d, nx: g.nx, ny: g.ny }], XF_ID, null, XF_ID, 0.005);
+  assert.ok(r.delta.dist < 0.12, `the view stays where it is (moved ${(100 * r.delta.dist).toFixed(0)} cm)`);
+});
+
+test('alignment: how exactly a view places the phone goes with how far off everything in it is', () => {
+  const vm = roughMap(0.01), look = (p, dir) => {
+    const frames = [0, 1, 2, 3].map((k) => {
+      const pose = poseLookDir([p[0] + 0.05 * k, 1.4, p[1]], [Math.sin((dir + 8 * k) * DEG), -0.2, -Math.cos((dir + 8 * k) * DEG)]), g = roughDepth(depthGrid(pose, INTR_AR, 24, 18, 0.25, 8), pose, 0.01);
+      return { pts: g.xyz, pose, intr: INTR_AR, d: g.d, nx: g.nx, ny: g.ny };
+    });
+    return checkAlignment(vm, frames, XF_ID, null, XF_ID, 0.005);
+  };
+  // 30 cm off: plain to see in a corner two metres away, hardly from across the room.
+  const near = look([-2.2, 1.9], -135), far = look([3.4, 2.9], -60), off = xf(0, [0.2, 0, 0.22]);
+  assert.ok(near.slack < 1.5 && far.slack > 1.5 * near.slack, `${near.slack.toFixed(1)} up close, ${far.slack.toFixed(1)} across the room`);
+  assert.ok(sureOf(near.info, near.xf, off) > 2 * sureOf(far.info, far.xf, off), 'an offset is that much clearer');
+});
+
+/** The practice room with doors and posters on its walls, small and quick to draw. */
+function smallPicture(pose, w = 160, h = 72) {
+  const gray = new Uint8Array(w * h), o = [pose[12], pose[13], pose[14]], k = INTR_AR.w / w;
+  for (let j = 0; j < h; j++) {
+    for (let i = 0; i < w; i++) {
+      const d = transformDir(pose, [((i + 0.5) * k - INTR_AR.cx) / INTR_AR.fx, -((j + 0.5) * k - INTR_AR.cy) / INTR_AR.fy, -1]);
+      const L = Math.hypot(d[0], d[1], d[2]), t = raycast(o, [d[0] / L, d[1] / L, d[2] / L]);
+      const p = [o[0] + (d[0] / L) * t, o[1] + (d[1] / L) * t, o[2] + (d[2] / L) * t];
+      gray[j * w + i] = Math.max(0, Math.min(255, hallShade(p, surfaceNormal(p))));
+    }
+  }
+  return { gray, w, h };
+}
+
+/** The practice room walked round once, with a photo of the walls every few steps: the map, and what the photos are matched by. */
+function roomScan(amt = 0) {
+  setScene('room');
+  const vm = amt ? roughMap(amt) : practiceMap(), keys = [];
+  for (let k = 0; k < 48; k++) {
+    const a = (k / 48) * Math.PI * 2, out = k % 2 ? 1 : -1, pose = poseLookDir([Math.cos(a) * 2.2, 1.4, Math.sin(a) * 1.8], [out * Math.cos(a), -0.1, out * Math.sin(a)]);
+    const g = depthGrid(pose, INTR_AR, 40, 30, 0.25, 6), im = smallPicture(pose, 300, 134), key = makeKey(im.gray, im.w, im.h, pose, INTR_AR, g);
+    if (key) keys.push(key);
+  }
+  return { vm, keys };
+}
+const pictured = (P) => smallPicture(P, 300, 134);
+/** Depth and pictures of the last moments, reported in AR coordinates S⁻¹: what solveAlignment gets. */
+function viewsOf(S, poses, rough = 0) {
+  const Si = xfInverse(S);
+  return {
+    frames: poses.map((P) => { let g = depthGrid(P, INTR_AR, 32, 24, 0.25, 6); if (rough) g = roughDepth(g, P, rough); return { pts: xfPoints(Si, g.xyz), pose: xfPose(Si, P), intr: INTR_AR, d: g.d, nx: g.nx, ny: g.ny }; }),
+    imgs: poses.filter((_, k) => k >= poses.length - 2).map((P) => { const im = pictured(P); return liveImage(im.gray, im.w, im.h, INTR_AR, xfPose(Si, P)); }),
+  };
+}
+
+test('photo match: a copy of the view a few cells wide tells which earlier photo was taken there, and which way it faced', () => {
+  const { keys } = roomScan(), S = xf(77 * DEG, [2, 0, -1]);
+  let found = 0, tried = 0;
+  for (let k = 0; k < 24; k++) {
+    const a = ((k + 0.4) / 24) * Math.PI * 2, out = k % 2 ? 1 : -1, look = Math.atan2(out * Math.cos(a), -out * Math.sin(a)) / DEG + (k % 3 - 1) * 9;
+    const P = heldAt([Math.cos(a) * 2.35, Math.sin(a) * 1.7], look, -12, k), raw = xfPose(xfInverse(S), P), im = pictured(P);
+    const near = lookAlikes(keys, liveImage(im.gray, im.w, im.h, INTR_AR, raw)).filter((l) => Math.hypot(l.pos[0] - P[12], l.pos[2] - P[14]) < 1 && Math.cos(l.heading - poseHeading(P)) > Math.cos(14 * DEG));
+    tried++;
+    if (near.length) found++;
+  }
+  assert.ok(found >= 0.8 * tried, `one of the best three was taken there, ${found} times out of ${tried}`);
+});
+
+test('alignment: where an earlier photo looks like the view is tried just as it is, however the floor plan has it', () => {
+  // The room's plan fits the view as well elsewhere, and nothing else is known about where the phone went.
+  const { vm, keys } = roomScan(), R = new Relocalizer({ voxels: vm, photoKeys: [], capture: {} });
+  let right = 0, wrong = 0;
+  for (let k = 0; k < 8; k++) {
+    const a = ((k + 0.3) / 8) * Math.PI * 2, S = xf((50 + 40 * k) * DEG, [1 - 0.3 * k, 0.1, 0.2 * k]);
+    const L = viewsOf(S, Array.from({ length: 8 }, (_, i) => heldAt([Math.cos(a) * (2.2 + 0.01 * i), Math.sin(a) * 1.8], Math.atan2(Math.cos(a), -Math.sin(a)) / DEG + 2 * i, -8, i / 5)));
+    const photo = { keys, imgs: L.imgs }, r = solveAlignment(vm, L.frames, { floorY: 0, global: false, looks: R._looks(photo), photo });
+    const at = [Math.cos(a) * 2.2, 1.4, Math.sin(a) * 1.8], d = r.xf && xfDelta(r.xf, S, xfApply(xfInverse(S), at));
+    if (d && d.dist < 0.12 && d.yaw < 3) right++;
+    else if (r.ok) wrong++;
+  }
+  assert.ok(right >= 4 && !wrong, `${right} of 8 found from the photos alone, ${wrong} wrong`);
+});
+
+test('alignment: with no floor in view, the photos tell how high the phone is held, or the floor is asked for', () => {
+  const { vm, keys } = roomScan(), S = xf(30 * DEG, [0.4, 0.05, -0.3]), was = xf(30 * DEG, [0.4, 0.7, -0.3]);
+  // Held 65 cm lower than when tracking was lost (somebody kneels), facing a wall with a poster or a door on it.
+  const look = (p, dir, pitch, lower = 0.65, at = was) => {
+    const L = viewsOf(S, Array.from({ length: 8 }, (_, i) => { const P = heldAt([p[0] + 0.01 * i, p[1]], dir + 1.5 * i, pitch, i / 5); P[13] -= lower; return P; }));
+    const r = solveAlignment(vm, L.frames, { floorY: 0, global: false, priors: [{ xf: at, radius: 1, yawRange: 20 }], guesses: [at], photo: { keys, imgs: L.imgs } });
+    return { ...r, high: 100 * (xfApply(r.xf, xfApply(xfInverse(S), [p[0], 1.4 - lower, p[1]]))[1] - 1.4 + lower) };
+  };
+  for (const [p, dir, pitch] of [[[2.3, 0.6], 80, 0], [[2.3, 0.6], 80, 14]]) {
+    const r = look(p, dir, pitch);
+    assert.ok(r.ok && Math.abs(r.high) < 8, `at ${p}: ${r.high.toFixed(0)} cm too high, ${r.status}`);
+  }
+  // Only upright edges in view: the same picture a step up. However good the match, it settles nothing.
+  const same = look([-1.5, 1.6], 200, 5);
+  assert.ok(same.metrics.photo > 0.9 && !same.ok && same.status === 'floor', `${same.status}, ${same.metrics.photo}`);
+  // Nor does a match that's hardly better than the ones a bit higher and lower: this one fits best 20 cm too high.
+  for (const n of [1443250101, 1448250116, 1455250137]) {
+    seed = n;
+    const vague = look([1.5, 1.4], 140, 5, 0.65, S);
+    assert.ok(vague.metrics.photo > 0.9 && !vague.ok && vague.status === 'floor', `${vague.status}, ${vague.high.toFixed(0)} cm too high, ${vague.metrics.photo}`);
+  }
+  // Nor does a fair match, even when the search along the wall came up with a height.
+  const fair = look([1.4, 1.5], 83, 8, 0.65, S);
+  assert.ok(fair.metrics.photo > 0.7 && !fair.ok && fair.status === 'floor', `${fair.status}, ${fair.metrics.photo}`);
+});
+
+test('alignment: the photos have the last word on the exact spot, and the match reported is the one at that spot', () => {
+  const { vm, keys } = hallScan(), S = xf(-95 * DEG, [0.3, -0.2, 2.5]), off = [];
+  for (const [z, look] of [[5.1, 64], [4.4, -100], [-4, 90], [1.1, 62]]) {
+    const L = hallLook(S, [0.1, z], look);
+    for (const f of L.frames) f.pts = roughDepth({ xyz: f.pts, d: f.d, nx: f.nx, ny: f.ny }, f.pose, 0.01).xyz;
+    const photo = { keys, imgs: L.imgs }, r = solveAlignment(vm, L.frames, { floorY: 0, global: false, priors: [{ xf: xf(S.yaw + 0.1, [S.t[0] + 0.3, S.t[1], S.t[2] - 0.4]), radius: 2, yawRange: 45 }], photo, rough: 0.005 });
+    if (!r.xf || r.metrics.photo == null) continue;
+    assert.ok(Math.abs(r.metrics.photo - photoScore(photo, r.xf, 1)) < 0.011, `reported ${r.metrics.photo}, ${photoScore(photo, r.xf, 1).toFixed(2)} there`);
+    if (r.ok) off.push(xfDelta(r.xf, S, xfApply(xfInverse(S), [0.1, 1.35, z])).dist);
+  }
+  setScene('room');
+  assert.ok(off.length >= 3 && Math.max(...off) < 0.05, `${off.map((v) => (100 * v).toFixed(0)).join(', ')} cm off with rough depth`);
+});
+
+test('alignment: where the photos show the very place the depth may fit loosely, but never see through a wall', () => {
+  const loose = { inlierFrac: 0.42, through: 0.04, free: 0.1 };
+  assert.ok(fitsWell(loose, 0.93) && !fitsWell(loose) && !fitsWell(loose, 0.8));
+  assert.ok(!fitsWell({ ...loose, through: 0.2 }, 0.99) && fitsWell({ inlierFrac: 0.7, through: 0.04, free: 0.02 }));
+});
+
+test('alignment: another spot that looks the same raises no doubt where the phone can\'t have got to', () => {
+  const { vm, keys } = hallScan(), S = xf(-95 * DEG, [0.3, -0.2, 2.5]);
+  for (const [z, look, whole = true] of [[3.2, 90], [5, 75], [5.6, 62, false], [4.7, 80, false], [0.2, 62, false], [-0.7, 80, false]]) {
+    // The same stretch of hallway once more, 6.4 m on: its photos match exactly as well as the ones taken here.
+    const L = hallLook(S, [0.1, z], look), here = [0.1, 1.35, z - 0.4], mine = keys.filter((k) => Math.abs(k.pos[2] - z) < 3.2);
+    const twice = (by) => [...mine, ...mine.map((k) => ({ ...k, pos: [k.pos[0], k.pos[1], k.pos[2] - by], pts: xfPoints(xf(0, [0, 0, -by]), k.pts) }))], photo = { keys: twice(6.4), imgs: L.imgs };
+    // Its double is as good a match, wherever the steps of the search happen to fall.
+    for (const by of whole ? [6.4, 6.415, 6.43, 6.445] : [6.4]) {
+      const { score, second } = slideSearch({ keys: twice(by), imgs: L.imgs }, S, [0, 1]);
+      assert.ok(score - second < (by === 6.4 ? 0.01 : 0.08), `${score.toFixed(2)} here, ${second.toFixed(2)} ${by} m on`);
+    }
+    if (!whole) continue;
+    const o = { floorY: 0, global: false, priors: [{ xf: S, radius: 2, yawRange: 30 }], photo }, near = solveAlignment(vm, L.frames, { ...o, near: { p: here, r: 3 } }), any = solveAlignment(vm, L.frames, o);
+    assert.ok(near.ok && xfDelta(near.xf, S, xfApply(xfInverse(S), here)).dist < 0.1, `${near.status}, ${near.metrics.photoPeak} ahead of the next best spot`);
+    assert.ok(any.metrics.photoPeak < 0.1, `with the whole hallway open: ${any.metrics.photoPeak} ahead of its double`);
+  }
+  setScene('room');
+});
+
+test('alignment: a place much higher or lower than expected, with no floor in view, takes more than a good match', () => {
+  const { vm, keys } = roomScan();
+  // ARCore came back 60 cm and 60° off. A similar picture half a metre further up fits the walls just as well.
+  for (const [p, dir, pitch, turn, t] of [[[-1.05, -1.52], 300, 0, -30, [-3.8, 0.1, 3.2]], [[0, 1.75], 104, 10, -70, [-0.8, 0.1, 1.2]]]) {
+    const S = xf(turn * DEG, t), poses = Array.from({ length: 8 }, (_, i) => heldAt([p[0] + 0.01 * i, p[1]], dir + 1.5 * i, pitch, i / 5)), L = viewsOf(S, poses), P = poses[7];
+    const at = xfApply(xfInverse(S), [P[12], P[13], P[14]]), y = S.yaw + 60 * DEG, q = xfApply(xf(y, [0, 0, 0]), at), was = xf(y, [P[12] + 0.45 - q[0], P[13] - q[1], P[14] + 0.4 - q[2]]);
+    const photo = { keys, imgs: L.imgs }, R = new Relocalizer({ voxels: vm, photoKeys: [], capture: {} });
+    const r = solveAlignment(vm, L.frames, { floorY: 0, global: false, priors: [{ xf: was, radius: 2, yawRange: 45 }], guesses: [was], looks: R._looks(photo), photo });
+    const e = xfDelta(r.xf, S, at);
+    assert.ok(!r.ok || (e.dist < 0.15 && e.yaw < 4), `taken ${(100 * e.dist).toFixed(0)} cm, ${e.yaw.toFixed(0)}° off with a match of ${r.metrics.photo}`);
+  }
+});
+
+test('tracking: held still in a hallway after a loss, one photo that shows the very place is enough', () => {
+  // 3 m on and turned to the other wall by the time ARCore is back, which goes on from its last pose. Nobody moves after that.
+  const { vm, keys } = hallScan(), out = [];
+  for (const k of [1, 5, 7]) {
+    seed = 51 + 7 * k;
+    const z0 = 5.5 - 0.9 * k, u = (t) => ramp(t, 2, 5.5), truth = (t) => heldAt([-0.45 * (2 * u(t) - 1), z0 - 3 * u(t)], -65 + 130 * u(t), -8, t), S = xfFromPoses(truth(5.5), truth(2));
+    const r = tracked({ vm: vm.clone(), seconds: 12, rough: 0.005, stub: { photoKeys: keys.map((x) => ({ ...x, space: 100, t: -20 })) }, image: (P) => ({ gray: hallImage(P), w: W_IMG, h: H_IMG }), truth, ar: (t) => (t < 2 ? XF_ID : t < 5.5 ? null : S), until: (ev) => !!ev });
+    out.push([r.said, r.end.dist, r.end.yaw, r.end.t - 5.5, r.left]);
+  }
+  setScene('room');
+  for (const [said, dist, yaw, after, left] of out) assert.ok(said === 'corrected' && dist < 0.05 && yaw < 1 && after < 4, `${said || 'nothing'} after ${after.toFixed(1)} s, ${left}`);
+});
+
+test('tracking: a height that was a guess in front of a wall is put right once the floor comes into view', () => {
+  // Somebody kneels while tracking is lost, and sees only wall then. ARCore goes on from its last pose: 65 cm too high.
+  const { vm, keys } = roomScan(), stub = { photoKeys: keys.map((x) => ({ ...x, space: 100, t: -20 })) };
+  for (const [p, dir] of [[[1.3, 2.25], 128], [[1.4, 1.5], 135], [[1.2, 2.1], 150]]) {
+    const truth = (t) => { const P = heldAt([p[0] + 0.1 * Math.sin(0.5 * Math.max(0, t - 4)), p[1]], dir + 6 * Math.sin(0.6 * Math.max(0, t - 4)) + 25 * ramp(t, 8, 10), -10 + 20 * ramp(t, 2, 4) - 35 * ramp(t, 8, 9), t); P[13] -= 0.65 * ramp(t, 2, 4); return P; };
+    const S = xfFromPoses(truth(4), truth(2)), r = tracked({ vm: vm.clone(), seconds: 18, stub, image: pictured, truth, ar: (t) => (t < 2 ? XF_ID : t < 4 ? null : S), until: (ev, R) => ev && ev.cm > 40 });
+    assert.ok(r.end.dist < 0.12 && r.end.yaw < 2, `${r.said}: ${r.left} ${(r.end.t - 9).toFixed(1)} s after the floor came into view`);
+  }
+});
+
+test('tracking: a bench that wasn\'t there before doesn\'t move the phone up or down', () => {
+  // Along the back wall, close by, with a bench in front of it from 5 s on: 45 cm high, and it hides the floor.
+  const truth = (t) => heldAt([0.6 + 0.4 * Math.sin(0.3 * t), 1.3], 180 + 8 * Math.sin(0.5 * t), -20, t);
+  const bench = (g, P, t) => {
+    if (t < 5) return;
+    for (let i = 0; i < g.xyz.length; i += 3) {
+      const u = (0.45 - P[13]) / (g.xyz[i + 1] - P[13]), x = P[12] + u * (g.xyz[i] - P[12]), z = P[14] + u * (g.xyz[i + 2] - P[14]);
+      if (g.xyz[i + 1] < 0.45 && z > 1.85) g.xyz.set([x, 0.45, z], i);
+    }
+  };
+  const r = tracked({ vm: practiceMap(), seconds: 25, truth, moved: bench, ar: () => XF_ID });
+  assert.ok(!r.said && r.off.every((o) => o.dist < 0.05), `${r.said}, at most ${(100 * Math.max(...r.off.map((o) => o.dist))).toFixed(0)} cm off`);
+});
+
+test('tracking: with the phone pointing down, the floor fits everywhere: what stands there has to fit as well', () => {
+  // Lost at a spot looking about level, back 4 s later half a metre on, turned by 40° and pointing at the floor.
+  const lost = (k, n, seconds, up = 99) => {
+    seed = n;
+    const a = k * 2.4, r = 1.2 + (k % 5) * 0.35, p = [r * 1.15 * Math.cos(a), r * 0.95 * Math.sin(a)], turn = k % 2 ? 40 : -40;
+    const truth = (t) => {
+      const u = ramp(t, 2, 6), w = Math.max(0, t - 7);
+      return heldAt([p[0] * (1 - 0.25 * u) + 0.1 * Math.sin(w * 0.6), p[1] * (1 - 0.25 * u)], 53 * k + turn * u + 22 * Math.sin(w * 0.7), -10 - 30 * u + 30 * ramp(t, up, up + 1), t);
+    };
+    const S = xfFromPoses(truth(6), truth(2));
+    return tracked({ vm: practiceMap(), seconds, truth, ar: (t) => (t < 2 ? XF_ID : t < 6 ? null : S), until: (ev) => !!ev && up === 99 });
+  };
+  // Spots where the floor alone fits as well 30 to 50 cm from the right place, and one where the rest shows it.
+  for (const [k, n] of [[151, 33], [154, 33], [181, 33]]) {
+    const r = lost(k, n, 11);
+    assert.ok(!r.said || r.end.dist < 0.12, `a floor settles nothing (${r.said}, ${r.left})`);
+  }
+  const r = lost(111, 11, 20);
+  assert.equal(r.said, 'corrected');
+  assert.ok(r.end.dist < 0.12 && r.end.yaw < 3, r.left);
+  // Here even that leaves two hand's breadths open. Looking up again tells.
+  const open = lost(151, 11, 20, 12);
+  assert.ok(open.end.dist < 0.1 && open.end.yaw < 2, `${open.left} with the phone level again`);
+});
+test('tracking: held still after a loss, one bit of wall is no proof of the place, however often it fits', () => {
+  // Turned by 80° meanwhile. Without photos, that wall fits just as well a quarter turn on.
+  seed = 22;
+  const a = 84, truth = (t) => heldAt([1.15 * (1 - 0.5 * ramp(t, 2, 6)) * Math.cos(a), 0.95 * (1 - 0.5 * ramp(t, 2, 6)) * Math.sin(a)], 1855 - 80 * ramp(t, 2, 6), -10, t);
+  const S = xfFromPoses(truth(6), truth(2)), r = tracked({ vm: practiceMap(), seconds: 16, truth, ar: (t) => (t < 2 ? XF_ID : t < 6 ? null : S), until: (ev) => !!ev });
+  assert.ok(!r.said || r.end.dist < 0.12, `${r.said}, ${r.left}`);
+});
+test('tracking: across a room, with everything too far off to tell the place exactly, it is found after a loss all the same', () => {
+  for (const n of [11, 22]) {
+    seed = n;
+    const truth = (t) => {
+      const u = ramp(t, 2, 5), w = Math.max(0, t - 5.5);
+      return heldAt([3 - 0.16 * u + 0.15 * Math.sin(w * 0.5), -2.3], -120 + 20 * Math.sin(w * 0.6), -6, t);
+    };
+    const S = xfFromPoses(truth(5), truth(2)), r = tracked({ vm: roughMap(0.01), seconds: 18, rough: 0.01, truth, ar: (t) => (t < 2 ? XF_ID : t < 5 ? null : S), until: (ev) => !!ev });
+    assert.ok(r.said === 'corrected' && r.end.dist < 0.2 && r.end.yaw < 3, `${r.said || 'not found'}, ${r.left}`);
+  }
+});
+test('tracking: a place found only roughly, with everything far off, is measured again from several spots', () => {
+  seed = 16338;
+  const vm = roughMap(0.01), S = xf(20 * DEG, [0.4, 0, -0.2]), off = xf(1.2 * DEG, [0.17, 0.01, 0.18]);
+  // From one end of the room, looking across it. The view after the loss puts the phone 22 cm off.
+  const truth = (t) => heldAt([3.1 + 0.4 * Math.sin(0.35 * t), 2.6 + 0.2 * Math.cos(0.3 * t)], -60 + 28 * Math.sin(0.6 * t), -8, t);
+  const P = Relocalizer.prototype, was = [P._tryGuesses, P._searchNear];
+  P._tryGuesses = () => null;
+  P._searchNear = function (t) { return t > 6 ? this._found(xfCompose(off, S), t, 3.2, {}) : null; };
+  let r;
+  try {
+    r = tracked({ vm, seconds: 34, rough: 0.01, truth, ar: (t) => (t < 2 ? XF_ID : t < 5 ? null : S) });
+  } finally {
+    [P._tryGuesses, P._searchNear] = was;
+  }
+  assert.ok(r.off.find((o) => o.t > 6.5).dist > 0.2, 'off at first');
+  assert.ok(r.end.dist < 0.13 && r.end.yaw < 2.5, `${r.left} half a minute later`);
+  assert.ok(!r.R.since && !r.R.loose, 'and settled: the latest depth counts again');
+});
+test('tracking: a slide that a single view from far off only hints at is found from several spots together', () => {
+  // Across the room everything is 5 m away: with rough depth, one view can't say for sure that it's 22 cm and 5.7° off.
+  const truth = (t) => heldAt([3.1 + 0.4 * Math.sin(0.35 * t), 2.6 + 0.2 * Math.cos(0.3 * t)], -60 + 28 * Math.sin(0.6 * t), -8, t);
+  const p = truth(8).slice(12, 15), S = (k) => {
+    const y = 5.7 * DEG * k, q = xfPoints(xf(y, [0, 0, 0]), new Float32Array(p));
+    return xf(y, [p[0] - q[0] + 0.16 * k, 0, p[2] - q[2] + 0.15 * k]);
+  };
+  for (const n of [4, 6]) {
+    seed = 900 + 7919 * n;
+    const r = tracked({ vm: roughMap(0.01), seconds: 26, rough: 0.01, truth, ar: (t) => S(ramp(t, 8, 8.3)) });
+    assert.ok(r.off.find((o) => o.t > 10).dist > 0.2, 'it did slide');
+    assert.ok(r.end.dist < 0.13 && r.end.yaw < 2, `${r.left} 18 s later`);
+  }
+});
+await (async () => {
+  // The whole session: walking along the walls, tracking gone for 3 s while the phone turns up to the ceiling, ARCore
+  // back in coordinates of its own. It says to tilt down; nobody does, so a new part starts by itself; once walls are in
+  // view again, that part is lined up with the first one while photos go on.
+  setScene('room');
+  const template = getTemplate('room'), capture = { id: 'c', template: 'room', engine: 'demo6', stats: {}, segments: 0 };
+  let onFrame;
+  const source = { tracking: '6dof', kind: 'demo', info: { label: 'check', depth: true }, overlay: null, start: async (o) => { onFrame = o.onFrame; }, stop() {} };
+  const quiet = console.error;
+  console.error = (...a) => { if (!/save failed/.test(String(a[0]))) quiet(...a); }; // nothing can be saved here
+  const session = new CaptureSession({ capture, template, source, settings: { voice: false, strictness: 'standard' }, speak: () => {} });
+  await session.start();
+  session.setBounds(new Bounds({ poly: [[-3.7, -3.2], [3.7, -3.2], [3.7, 3.2], [-3.7, 3.2]], floorY: 0, segment: session.segment, space: session.viewSpace }));
+  const lost = 24, back = 27, down = 46, S = xf(50 * DEG, [1.2, 0.1, -0.7]), events = [], cues = new Set();
+  const truth = (t) => {
+    const a = 0.24 * Math.min(t, lost) + 0.24 * Math.max(0, t - down), up = 80 * (ramp(t, lost, lost + 1.5) - ramp(t, down, down + 1.5));
+    return heldAt([2.5 * Math.cos(a), 2.1 * Math.sin(a)], Math.atan2(-Math.cos(a), Math.sin(a)) / DEG + 30 * Math.sin(t * 0.5) + 40 * ramp(t, lost, back), -10 + up, t);
+  };
+  let photos = 0, gone = 0, linked = null;
+  for (let t = 0.1; t < 75 && !linked; t += 0.1) {
+    const P = truth(t), away = t > lost && t < back, M = t >= back ? S : XF_ID, pose = away ? null : Float32Array.from(xfPose(xfInverse(M), P)), raw = pose && pose.slice();
+    // The app moves the pose into the map's coordinates in place; depth points follow it.
+    const grid = (nx, ny, a = 0.25, b = 8) => { const g = depthGrid(P, INTR_AR, nx, ny, a, b); return { ...g, xyz: xfPoints(xfCompose(xfFromPoses(raw, pose), xfInverse(M)), g.xyz) }; };
+    let im = null;
+    const picture = () => (im = im || smallPicture(P));
+    onFrame({
+      t, pose, hit: null, trackState: away ? 'lost' : 'ok', intr: INTR_AR, displayIntr: INTR_AR, toScreen: () => null, depth: away ? null : { median: () => 2, grid },
+      requestAnalysis: away ? undefined : () => Promise.resolve(picture()),
+      requestCandidate: away ? undefined : () => Promise.resolve({ ...picture(), image: { release() {}, sampleColors: () => null, encodeBoth: () => Promise.reject(new Error('nowhere to save')) } }),
+    });
+    for (let k = 0; k < 4; k++) await null;
+    for (const e of session.events.splice(0)) events.push({ t, ...e });
+    if (session.live.cue) cues.add(session.live.cue.label);
+    if (t < lost) photos = session.frames.length;
+    if (t > back && !session.voxels.vox.size) gone++;
+    linked = events.find((e) => e.type === 'partsLinked');
+  }
+  console.error = quiet;
+  const at = (type) => (events.find((e) => e.type === type) || {}).t;
+  assert.ok(photos >= 15, `${photos} photos before the loss`);
+  assert.ok(cues.has('Tilt down'), `the screen says to tilt down (${[...cues].join(', ')})`);
+  assert.ok(at('newPart') > back + 11 && at('newPart') < back + 17 && session.partNo === 2, `a new part by itself, ${(at('newPart') - back).toFixed(1)} s after it`);
+  const second = session.frames.filter((f) => f.segment === 2);
+  assert.ok(linked && second.length >= 3, `lined up again, with ${second.length} photos meanwhile`);
+  const link = capture.links[0], d = xfDelta(link.xf, S, [0, 1.4, 0]);
+  assert.ok(link.from === second[0].space && link.to === 100 && d.dist < 0.12 && d.yaw < 2, `within ${(100 * d.dist).toFixed(0)} cm and ${d.yaw.toFixed(1)}°`);
+  assert.equal(session.viewSpace, 100, 'and the first part\'s map is on screen again');
+  passed++;
+  console.log('  ok whole session: a loss at the ceiling, a new part by itself, and its map back once it is lined up');
+})();
+
+/** Looking out at the wall next to spot k of n on a lap of the practice room, in an AR session that's S⁻¹ off: the frames and pictures, and where the phone is in it. */
+function onLap(k, n, S, pitch, rough) {
+  const a = (k / n) * Math.PI * 2 + 0.16, p = [Math.cos(a) * 1.9, Math.sin(a) * 1.5], dir = Math.atan2(Math.cos(a), -Math.sin(a)) / DEG + 12;
+  const poses = Array.from({ length: 8 }, (_, i) => heldAt([p[0] + 0.01 * i, p[1]], dir + 1.5 * i, pitch, i / 5));
+  return { ...viewsOf(S, poses, rough), at: xfApply(xfInverse(S), Array.from(poses[7].slice(12, 15))) };
+}
+
+test('alignment: a scan that never saw the floor doesn\'t get its height from the one in view', () => {
+  const { keys } = roomScan(), vm = new VoxelMap(0.2, 7), S = xf(40 * DEG, [0.4, 0.1, -0.7]);
+  for (let k = 0; k < 120; k++) {
+    const a = (k / 120) * Math.PI * 2;
+    for (const [p, d] of [[[Math.cos(a) * 2.6, 1.4, Math.sin(a) * 2.2], [-Math.cos(a), -0.15, -Math.sin(a)]], [[Math.cos(a) * 1.9, 1.4, Math.sin(a) * 1.6], [Math.cos(a), -0.1, Math.sin(a)]]]) {
+      const { xyz } = depthGrid(poseLookDir(p, d), INTR_AR, 24, 18, 0.25, 8), high = [];
+      for (let i = 0; i < xyz.length; i += 3) if (xyz[i + 1] > 0.35) high.push(xyz[i], xyz[i + 1], xyz[i + 2]);
+      vm.integrate(Float32Array.from(high), p);
+    }
+  }
+  // The photos show a wall like this one half a step up or down, and walls fit at any height.
+  for (const by of [0.4, 0.5, -0.5]) {
+    const moved = keys.map((k) => ({ ...k, pos: [k.pos[0], k.pos[1] + by, k.pos[2]], pts: xfPoints(xf(0, [0, by, 0]), k.pts) }));
+    for (const k of [6, 7, 13]) {
+      seed = 900 + k;
+      const L = onLap(k, 16, S, -20, 0.005), r = solveAlignment(vm, L.frames, { floorY: null, global: false, priors: [{ xf: S, radius: 1, yawRange: 45 }], guesses: [S], photo: { keys: moved, imgs: L.imgs }, rough: 0.004 }), e = xfDelta(r.xf, S, L.at);
+      assert.ok(poolLive(L.frames).floorY != null, 'the floor is in view');
+      assert.ok(!r.ok || e.dist < 0.2 || r.metrics.photo >= 0.95, `taken ${(100 * e.dist).toFixed(0)} cm off with a match of ${r.metrics.photo}`);
+    }
+  }
+});
+
+test('alignment: a room whose two sides look exactly the same gives no place, however well one of them matches', () => {
+  const { vm, keys } = roomScan(), round = xf(Math.PI, [0, 0, 0]), S = xf(40 * DEG, [0.4, 0.1, -0.7]);
+  const both = [...keys, ...keys.map((k) => ({ ...k, pos: [-k.pos[0], k.pos[1], -k.pos[2]], fwd: [-k.fwd[0], k.fwd[1], -k.fwd[2]], pts: xfPoints(round, k.pts) }))];
+  for (const k of [3, 7, 13]) {
+    seed = 700 + k;
+    const L = onLap(k, 16, S, -8, 0), here = xfApply(S, L.at), sides = [S, xfCompose(round, S)].map((x) => ({ xf: x, radius: 1.5, yawRange: 30 }));
+    const look = (some, near = null) => { const photo = { keys: some, imgs: L.imgs }; return solveAlignment(vm, L.frames, { floorY: 0, global: false, priors: sides, looks: new Relocalizer({ voxels: vm, photoKeys: [], capture: {} })._looks(photo), photo, near }); };
+    const one = look(keys), two = look(both), close = look(both, { p: here, r: 1.5 });
+    assert.ok(one.ok && xfDelta(one.xf, S, L.at).dist < 0.1, `spot ${k}, with its own photos: ${one.status}`);
+    assert.ok(!two.ok, `spot ${k}, with both sides alike: taken ${(100 * xfDelta(two.xf, S, L.at).dist).toFixed(0)} cm off with a match of ${two.metrics.photo}`);
+    assert.ok((close.ok || close.status === 'floor') && xfDelta(close.xf, S, L.at).dist < 0.1, `spot ${k}, where the other side is out of reach: ${close.status}`);
+  }
 });
 
 test('re-alignment: a slow, steady sweep gathers views from different spots (it used to wait for ever)', () => {

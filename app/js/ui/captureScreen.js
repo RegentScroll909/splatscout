@@ -30,7 +30,7 @@ const REASON = {
   manual: 'Re-aligning',
 };
 
-const PART_TEXT = 'Carry on now: this becomes a new part of the scan, and SplatStation joins the parts on the PC from the photos where they overlap.';
+const CHECK_CARD = 2.5; // s a check after lost tracking runs before the card with the last photos comes up
 
 const ALIGN_TEXT = {
   more: ['Look around slowly', 'Sweep the phone across walls and furniture you scanned before.'],
@@ -159,22 +159,23 @@ export async function captureScreen(root, { captureId, navigate }) {
     h('div.row.tight.wrap', mapBtn, acceptBtn, manualBtn, rotL, rotR, h('button.btn.small.hud-interactive', { onclick: () => keepScanning() }, icon('plus'), 'Keep scanning (new part)')),
   );
 
-  // Tracking was lost and the view didn't line up again: carry on as a new part (or search instead).
-  // Then, while a new part's first photos are taken, which part this is and what to overlap.
+  // Tracking was lost and the view doesn't match yet: the last photos, to point the phone back at. Then, while a
+  // new part's first photos are taken, which part this is and what to overlap.
   const partKicker = h('div.panel-kicker');
   const partTitle = h('div.panel-title');
   const partDetail = h('div.panel-detail');
   const partRefs = h('div.part-refs');
   const partCount = h('span.part-count.mono');
-  const offerRow = h('div.row.tight.wrap',
-    h('button.btn.primary.hud-interactive', { onclick: () => keepScanning() }, icon('plus'), 'Keep scanning (new part)'),
-    h('button.btn.small.ghost.hud-interactive', { onclick: () => session && session.findPlace() }, 'Find my place'));
-  const overlapRow = h('div.row.tight', partCount, h('button.btn.small.ghost.hud-interactive', { onclick: () => skipOverlap() }, 'Skip'));
+  const checkLeft = h('span.part-count.mono');
+  const checkRow = h('div.row.tight', checkLeft, h('button.btn.small.hud-interactive', { onclick: () => keepScanning() }, icon('plus'), 'New part now'));
+  const placeBtn = h('button.btn.small.ghost.hud-interactive', { onclick: () => openMapSheet() }, icon('map'), 'Show me on the map');
+  const overlapRow = h('div.row.tight', partCount, placeBtn, h('button.btn.small.ghost.hud-interactive', { onclick: () => skipOverlap() }, 'Hide'));
   const partPanel = h('div.align-panel.part-panel.hidden.hud-interactive',
-    h('div.panel-head', icon('align'), partKicker), partTitle, partDetail, partRefs, offerRow, overlapRow);
+    h('div.panel-head', icon('align'), partKicker), partTitle, partDetail, partRefs, checkRow, overlapRow);
   const recent = []; // the last few photos: {id, url}, to show what a new part should overlap
   let partRefIds = [];
   let partUrls = [];
+  const photosOf = (ids) => (ids || []).map((id) => recent.find((r) => r.id === id) || partUrls.find((r) => r.id === id)).filter(Boolean);
   // Full-screen gesture layer for fine-tuning by hand.
   const alignPad = h('div.align-pad.hidden.hud-interactive', h('div.align-pad-hint', 'Drag to slide the scan · twist with two fingers to turn it'));
 
@@ -229,6 +230,9 @@ export async function captureScreen(root, { captureId, navigate }) {
   let manual = false;
   let resumeMode = false;
   let cueKind = '';
+  let partHidden = 0; // the part whose card was put away
+  let lostSaid = false; // "Tracking lost" was said out loud: say when it's back
+  let backSaid = false; // … and what to point the phone at, once the card with the last photos is up
 
   mapCanvas.addEventListener('click', () => {
     mapBig = !mapBig;
@@ -395,7 +399,7 @@ export async function captureScreen(root, { captureId, navigate }) {
         h('button.btn.primary.big', { onclick: () => begin(canResume) },
           canResume ? 'Continue in AR' : isXR ? 'Start AR capture' : engine.startsWith('demo') ? 'Start practice' : 'Start camera'),
         canResume ? h('button.btn', { onclick: () => begin(false) }, 'Start a new map instead') : null,
-        engine.startsWith('demo') ? h('p.small.muted', 'Desktop: drag to look, WASD to walk, Q/E down/up, T toggles the auto-tour. J fakes a tracking jump, L fakes lost tracking. Touch: left half moves, right half looks.') : null,
+        engine.startsWith('demo') ? h('p.small.muted', 'Desktop: drag to look, WASD to walk, Q/E down/up, T toggles the auto-tour. J fakes a tracking jump, L fakes lost tracking, K the same without AR noticing how far you moved meanwhile. Touch: left half moves, right half looks.') : null,
         h('button.btn.ghost', { onclick: () => navigate(existing.length ? `#/review/${captureId}` : '#/') }, 'Cancel'),
       ),
     );
@@ -531,6 +535,8 @@ export async function captureScreen(root, { captureId, navigate }) {
     if (!session) return;
     setManual(false);
     mapHint = null;
+    const note = document.getElementById('toast');
+    if (note) note.classList.remove('show'); // it would cover the button
     mapSheet.classList.remove('hidden');
     drawMapSheet();
   }
@@ -551,17 +557,19 @@ export async function captureScreen(root, { captureId, navigate }) {
     const dpr = Math.min(2, window.devicePixelRatio || 1);
     const w = Math.max(1, Math.round(r.width * dpr)), hh = Math.max(1, Math.round(r.height * dpr));
     if (mapSheetCanvas.width !== w || mapSheetCanvas.height !== hh) [mapSheetCanvas.width, mapSheetCanvas.height] = [w, hh];
-    mapView = drawTopDown(mapSheetCanvas, {
-      voxels: session.voxels, frames: session.shownFrames(), pose: null, space: session.viewSpace, capture, bounds: session.bounds, hint: mapHint, big: true,
-    });
+    mapView = drawTopDown(mapSheetCanvas, { ...session.placeMap(), pose: null, capture, hint: mapHint, big: true });
   }
 
   function submitMapHint() {
     if (!session || !mapHint) return;
-    session.hintMapPosition(mapHint.p, mapHint.heading);
+    if (session.reloc && session.reloc.mode === 'search') {
+      session.hintMapPosition(mapHint.p, mapHint.heading);
+      toast('Searching around that spot. Sweep the phone slowly over the walls.', 4000);
+    } else if (session.placeOnMap(mapHint.p, mapHint.heading)) {
+      toast('Looking for the exact place around there. Carry on meanwhile.', 4000);
+    }
     closeMapSheet();
     feedback();
-    toast('Searching around that spot. Sweep the phone slowly over the walls.', 4000);
   }
 
   function acceptAlignment() {
@@ -572,7 +580,7 @@ export async function captureScreen(root, { captureId, navigate }) {
   /** Carry on as a new part of the scan (no confirmation: nothing is lost, SplatStation joins the parts). */
   function keepScanning() {
     if (!session || !session.reloc) return;
-    session.startNewPart();
+    session.newPartNow();
     setManual(false);
     closeMapSheet();
     toggleGhost(false);
@@ -580,40 +588,58 @@ export async function captureScreen(root, { captureId, navigate }) {
 
   /** Done overlapping (or there's nothing to overlap): the guide takes over again. */
   function skipOverlap() {
-    if (!session || !session.overlap) return;
+    if (!session) return;
+    partHidden = session.partNo;
+    if (!session.overlap) return;
     session.overlap.done = true;
     session.lastGuide = 0;
   }
 
-  /** The new-part offer, or a new part's overlap photos still to take. */
-  function renderPart(R, P, offer) {
+  /**
+   * What to point the phone back at: after lost tracking (R), then for a new part's first photos, which overlap the
+   * earlier ones, and after those for as long as it isn't lined up with the earlier scan (there's no arrow till then).
+   */
+  function renderPart(R, P) {
     const ov = P && P.overlap;
-    partPanel.classList.toggle('hidden', !offer && !ov);
-    if (!offer && !ov) return;
-    offerRow.classList.toggle('hidden', !offer);
-    overlapRow.classList.toggle('hidden', !!offer);
-    if (offer) {
+    const seek = !R && !ov && !!P && P.searching && !P.placed && partHidden !== P.no;
+    const up = !!(R || ov || seek);
+    partPanel.classList.toggle('hidden', !up);
+    capRoot.classList.toggle('carded', up);
+    if (!up) return;
+    checkRow.classList.toggle('hidden', !R);
+    overlapRow.classList.toggle('hidden', !!R);
+    if (R) {
+      const refs = photosOf(session.placePhotos());
       partKicker.textContent = REASON[R.reason] || 'Tracking was lost';
-      partTitle.textContent = 'Keep scanning as a new part?';
-      partDetail.textContent = R.since > 6
-        ? `${PART_TEXT} Or aim at something you scanned: if it lines up, you carry straight on.`
-        : `The view no longer lines up with your scan. ${PART_TEXT}`;
+      partTitle.textContent = R.steep ? 'Get a wall back in view' : refs.length ? 'Point the phone back at this' : 'Look back at what you scanned';
+      partDetail.textContent = R.steep
+        ? `The ${R.steep > 0 ? 'ceiling' : 'floor'} looks the same everywhere. Tilt ${R.steep > 0 ? 'down' : 'up'} to a wall or furniture you scanned: photos carry on by themselves as soon as it's recognised.`
+        : 'Look around slowly there: photos carry on by themselves as soon as the view matches your scan.';
+      checkLeft.textContent = R.left > 0 ? `New part in ${Math.ceil(R.left)} s` : 'Almost there…';
+      setPartRefs(refs);
+      return;
+    }
+    placeBtn.classList.toggle('hidden', !session.home);
+    partKicker.textContent = `Part ${P.no}${P.linked ? ' · lined up' : P.placed ? ' · roughly placed' : P.searching ? ' · finding your scan' : ''}`;
+    if (seek) {
+      partTitle.textContent = 'Look back at what you scanned';
+      partDetail.textContent = 'Photos carry on. Your map and the arrow come back when the phone recognises a spot, or when you show it where you are.';
+      partCount.textContent = '';
       setPartRefs([]);
       return;
     }
     const resume = ov.reason === 'resume';
-    partKicker.textContent = `Part ${P.no}${P.linked ? ' · lined up' : P.searching ? ' · finding your scan' : ''}`;
     partTitle.textContent = resume ? 'Start where you left off' : 'First, overlap what you scanned';
     partDetail.textContent = resume
       ? 'Stand near one of these spots and aim the same way, with a corner or the floor in view. These photos tie this part to the earlier ones.'
-      : 'Step back to where tracking was lost and photograph what you scanned just before (these photos), with a corner or the floor in view. They tie the parts together.';
+      : `Step back to where tracking was lost and photograph what you scanned just before${partUrls.length ? ' (these photos)' : ''}, with a corner or the floor in view. They tie the parts together.`;
     partCount.textContent = `${ov.got} of ${ov.need} photos`;
     setPartRefs(resume ? refFrames.map((f, i) => ({ id: f.id, url: refUrls[i] })) : partUrls);
   }
 
   /** A new part started: keep the photos taken just before it (what it should overlap) on show. */
   function notePartRefs(ids) {
-    const keep = (ids || []).map((id) => recent.find((r) => r.id === id)).filter(Boolean);
+    const keep = photosOf(ids);
     for (const u of partUrls) if (!recent.includes(u) && !keep.includes(u)) URL.revokeObjectURL(u.url);
     partUrls = keep;
     partRefIds = keep.map((r) => r.id);
@@ -629,6 +655,7 @@ export async function captureScreen(root, { captureId, navigate }) {
 
   function realign() {
     if (!session || !session.reloc) return;
+    if (session.home) return openMapSheet(); // this part isn't lined up with the earlier scan yet: ask where it is
     if (session.voxels.stats().solid < 150) return toast('Scan a little more first: there\'s nothing to line up with yet.');
     session.realignNow();
   }
@@ -758,13 +785,16 @@ export async function captureScreen(root, { captureId, navigate }) {
       if (e.reason === 'resume' && session.sixdof && !(session.bounds && session.bounds.poly) && settings.guide !== false && !(source.kind === 'demo' && capture.tour)) {
         startBounds();
       }
-    } else if (e.type === 'newPartOffer') {
+    } else if (e.type === 'trackingLost') {
       buzz([60, 40, 60]);
-      say('Tracking lost. Tap keep scanning to carry on as a new part.');
+      lostSaid = true;
     } else if (e.type === 'newPart') {
+      lostSaid = false;
       if (e.reason !== 'resume') {
         notePartRefs(e.refs);
-        toast(`Part ${e.part} started. First, a few photos of what you just scanned.`, 4500);
+        if (e.again) return; // tracking slipped once more before the first photo: that was said already
+        buzz([60, 40, 60]);
+        toast(`Part ${e.part} started${e.placed ? ', shown about where you are on your map' : ''}. First, a few photos of what you just scanned.`, 4500);
         say('New part. First, photograph what you just scanned.');
       } else {
         showRef();
@@ -776,10 +806,16 @@ export async function captureScreen(root, { captureId, navigate }) {
       toast('Overlap done: carry on. The parts are joined on the PC.', 4000);
     } else if (e.type === 'partsLinked') {
       if (settings.sounds) chime();
-      toast(`Found your earlier scan: its coverage${e.area ? ' and scan area' : ''} ${e.area ? 'are' : 'is'} back on screen.`, 4500);
-      say('Found your earlier scan.');
-    } else if (e.type === 'trackingBack') {
-      toast('Tracking back: position checked against the scan.');
+      toast(e.placed ? 'Lined up with your earlier scan.' : `Found your earlier scan: its coverage${e.area ? ' and scan area' : ''} ${e.area ? 'are' : 'is'} back on screen.`, 4500);
+      say(e.placed ? 'Lined up with your earlier scan.' : 'Found your earlier scan.');
+    } else if (e.type === 'misplaced') {
+      toast('Your earlier scan was shown in the wrong place. It comes back when the phone sees it again.', 4500);
+    } else if (e.type === 'trackingBack' || (e.type === 'corrected' && e.reason === 'lost')) {
+      if (settings.sounds) chime();
+      buzz([20, 40, 20]);
+      toast('Tracking is back. Carry on.');
+      if (lostSaid) say('Carry on.');
+      lostSaid = false;
     } else if (e.type === 'corrected') {
       toast(`Position corrected by ${e.cm} cm`);
     } else if (e.type === 'spotSkipped') {
@@ -809,17 +845,21 @@ export async function captureScreen(root, { captureId, navigate }) {
     const L = session.live;
     const R = L.reloc;
     const searching = !!(R && R.mode === 'search');
-    const offer = !!(R && R.mode === 'offer');
+    const checking = !!(R && R.mode === 'check');
     const marking = !!session.boundsDraft;
+    const back = checking && !marking && !session.paused && R.since > CHECK_CARD; // the card with the last photos
+
+    if (back && !backSaid) say(R.steep ? `Tilt ${R.steep > 0 ? 'down' : 'up'}, to a wall you scanned.` : 'Point the phone back at what you scanned.');
+    backSaid = back;
 
     let pr = L.primary;
     if (skipMode && !marking) pr = { level: 'info', title: 'Skip spots', detail: 'Tap a surface to stop counting it. Tap Skip again when you\'re done.' };
-    if (R && R.mode === 'check') pr = { level: 'info', title: 'Checking position…', detail: 'Tracking was interrupted. Photos wait a moment while the view is matched against the scan.' };
+    if (checking) pr = { level: 'info', title: 'Finding your place…', detail: 'Tracking was interrupted. Hold still for a second while the view is matched with your scan.' };
     // The arrow in the middle already says what the guide wants: the banner is for problems.
     if (pr && pr.id === 'guide' && L.cue && !marking && !skipMode) pr = null;
-    coach.classList.toggle('hidden', searching || offer || !pr);
+    coach.classList.toggle('hidden', searching || back || !pr);
     if (pr) {
-      coach.className = 'coach ' + pr.level + (searching || offer ? ' hidden' : '');
+      coach.className = 'coach ' + pr.level + (searching || back ? ' hidden' : '');
       if (coach.dataset.icon !== pr.level) {
         mount(coachIcon, icon(LEVEL_ICON[pr.level] || 'info'));
         coach.dataset.icon = pr.level;
@@ -831,21 +871,21 @@ export async function captureScreen(root, { captureId, navigate }) {
     if (searching) renderAlign(R);
     else {
       if (manual) setManual(false);
-      if (!mapSheet.classList.contains('hidden')) closeMapSheet();
+      if (!mapSheet.classList.contains('hidden') && !session.home) closeMapSheet();
     }
-    renderPart(R, searching || marking ? null : L.part, offer);
+    renderPart(back ? R : null, searching || marking || checking ? null : L.part);
 
     boundsBar.classList.toggle('hidden', !marking);
     hudBottom.classList.toggle('hidden', marking);
-    tools.classList.toggle('hidden', !session.sixdof || marking || searching || offer);
+    tools.classList.toggle('hidden', !session.sixdof || marking || searching || checking);
     capRoot.classList.toggle('aligning', searching);
     if (marking) cornerCount.textContent = `(${session.boundsDraft.corners.length})`;
     mount(readouts, ...Object.values(L.chips || {}).map((c) => h('div.readout.' + c.level, h('span.readout-dot'), h('span.readout-lbl', c.label), h('span.readout-val', c.value))));
     const pass = session.pass;
-    const cu = !marking && !searching && !offer ? L.closeup : null; // a close-up being taken
+    const cu = !marking && !searching && !checking ? L.closeup : null; // a close-up being taken
     closeupBtn.classList.toggle('active', !!(session.closeup || session.closeupWanted));
     passIdx.textContent = marking ? 'AREA' : cu ? 'CLOSE' : `${String(session.passIndex + 1).padStart(2, '0')}/${String(template.passes.length).padStart(2, '0')}`;
-    passName.textContent = marking ? 'Marking the scan area' : searching ? 'Re-aligning' : offer ? 'Tracking lost' : cu ? `Close-up ${Math.min(cu.done + 1, cu.total)} of ${cu.total}` : L.part && L.part.no > 1 ? `${pass.name} · part ${L.part.no}` : pass.name;
+    passName.textContent = marking ? 'Marking the scan area' : searching ? 'Re-aligning' : checking ? 'Tracking lost' : cu ? `Close-up ${Math.min(cu.done + 1, cu.total)} of ${cu.total}` : L.part && L.part.no > 1 ? `${pass.name} · part ${L.part.no}` : pass.name;
     passBar.style.width = Math.round(Math.min(1, cu ? cu.done / cu.total : L.passProgress || 0) * 100) + '%';
     if (L.coverage) {
       const v = L.coverage.value;
@@ -886,7 +926,7 @@ export async function captureScreen(root, { captureId, navigate }) {
         `tex ${m.texture.toFixed(3)} spread ${m.textureSpread.toFixed(2)}  rot ${m.rotSpeed.toFixed(1)}°/s  lin ${m.linSpeed == null ? '-' : m.linSpeed.toFixed(2)}\n` +
         `flow ${m.flowSpeed.toFixed(3)}  depth ${m.depthMed ? m.depthMed.toFixed(2) : '-'}m  h ${L.height == null ? '-' : L.height.toFixed(2)}m  floor ${session.floorHeight().toFixed(2)}\n` +
         `vox ${session.voxels.vox.size} solid ${vs.solid} out ${vs.outside}  q ${vs.q0}/${vs.q1}/${vs.q2}/${vs.q3}\n` +
-        (x ? `align ${(x.yaw / DEG).toFixed(1)}° ${x.t.map((v) => v.toFixed(2)).join(' ')}  space ${session.space}${session.viewSpace !== session.space ? ` on ${session.viewSpace}` : ''}${session.reloc.bg ? `  bg ${session.reloc.bg.status} ${session.reloc.bg.confidence.toFixed(2)}` : ''}` : '') +
+        (x ? `align ${(x.yaw / DEG).toFixed(1)}° ${x.t.map((v) => v.toFixed(2)).join(' ')}  space ${session.space}${session.viewSpace !== session.space ? ` on ${session.viewSpace}${session.own ? '?' : ''}` : ''}${session.reloc.bg ? `  bg ${session.reloc.bg.status} ${session.reloc.bg.confidence.toFixed(2)}` : ''}` : '') +
         (R && R.metrics ? `\n${JSON.stringify(R.metrics)}` : '');
     }
   }
@@ -940,7 +980,7 @@ export async function captureScreen(root, { captureId, navigate }) {
     const kind = c.kind === 'turn' ? (c.arrow > 0 ? 'turnR' : 'turnL') : c.kind;
     if (kind !== cueKind) {
       cueKind = kind;
-      mount(cueIcon, icon(c.kind === 'turn' ? 'turn' : c.kind === 'around' ? 'around' : c.kind === 'hold' ? 'hold' : 'arrow'));
+      mount(cueIcon, icon(c.kind === 'turn' ? 'turn' : c.kind === 'around' ? 'around' : c.kind === 'hold' || c.kind === 'lost' ? 'hold' : c.kind === 'look' ? 'align' : 'arrow'));
     }
     const rot = c.kind === 'walk' || c.kind === 'tilt' || c.kind === 'height' ? `rotate(${c.arrow}deg)` : c.kind === 'turn' && c.arrow < 0 ? 'scaleX(-1)' : '';
     cueIcon.firstChild.style.transform = rot;

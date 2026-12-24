@@ -130,6 +130,23 @@ export function angularVelocity(a, b, dt) {
   return [x * k, y * k, z * k];
 }
 
+/** Pose b moved on by k times the motion (turn and shift) that took pose a to pose b. */
+export function carryOn(a, b, k) {
+  const out = Float32Array.from(b);
+  for (let i = 12; i < 15; i++) out[i] = b[i] + k * (b[i] - a[i]);
+  // The turn from a to b in world axes, Rb · Raᵀ, as an axis and an angle.
+  const r = (i, j) => b[i] * a[j] + b[4 + i] * a[4 + j] + b[8 + i] * a[8 + j];
+  const ax = [r(2, 1) - r(1, 2), r(0, 2) - r(2, 0), r(1, 0) - r(0, 1)], l = v3.len(ax);
+  if (l < 1e-6) return out;
+  const u = v3.scale(ax, 1 / l), ang = Math.atan2(l, r(0, 0) + r(1, 1) + r(2, 2) - 1) * k;
+  const c = Math.cos(ang), sn = Math.sin(ang);
+  for (const o of [0, 4, 8]) {
+    const d = [b[o], b[o + 1], b[o + 2]], x = v3.cross(u, d), dot = v3.dot(u, d) * (1 - c);
+    for (let i = 0; i < 3; i++) out[o + i] = d[i] * c + x[i] * sn + u[i] * dot;
+  }
+  return out;
+}
+
 /** OpenGL projection matrix from pinhole intrinsics (top-left pixel origin). */
 export function projectionFromIntrinsics({ fx, fy, cx, cy, w, h }, near = 0.05, far = 100) {
   const m = new Float32Array(16);

@@ -102,6 +102,22 @@ export function framesIn(frames, capture, space, filter = (f) => f.tracked && f.
   return out;
 }
 
+/** A saved scan area moved by `x` into another part's coordinates (`space`). */
+export function moveBounds(b, x, space) {
+  const p = (q) => {
+    const r = xfApply(x, [q[0], 0, q[1]]);
+    return [r[0], r[2]];
+  };
+  return {
+    ...b,
+    poly: b.poly ? b.poly.map(p) : null,
+    floorY: b.floorY == null ? null : b.floorY + x.t[1],
+    top: b.top == null ? null : b.top + x.t[1],
+    skips: (b.skips || []).map((k) => [...xfApply(x, k), k[3]]),
+    space,
+  };
+}
+
 /** The scan area for `space`: its own, or one marked in a part lined up with it (moved), or null. */
 export function boundsIn(capture, space) {
   const own = boundsFor(capture, space);
@@ -111,19 +127,7 @@ export function boundsIn(capture, space) {
   for (const s of spaces) {
     const b = boundsFor(capture, s);
     const x = b && s !== space ? spaceXf(capture, s, space) : null;
-    if (!x) continue;
-    const p = (q) => {
-      const r = xfApply(x, [q[0], 0, q[1]]);
-      return [r[0], r[2]];
-    };
-    return {
-      ...b,
-      poly: b.poly ? b.poly.map(p) : null,
-      floorY: b.floorY == null ? null : b.floorY + x.t[1],
-      top: b.top == null ? null : b.top + x.t[1],
-      skips: (b.skips || []).map((k) => [...xfApply(x, k), k[3]]),
-      space,
-    };
+    if (x) return moveBounds(b, x, space);
   }
   return null;
 }
