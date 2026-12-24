@@ -10,7 +10,8 @@
 
 import * as THREE from 'three';
 import { OrbitControls } from 'three/addons/controls/OrbitControls.js';
-import { SparkRenderer, SplatMesh, SplatFileType } from '@sparkjsdev/spark';
+import { SparkRenderer, SplatAccumulator, SplatMesh, SplatFileType } from '@sparkjsdev/spark';
+import { splatSettings, tuneSpark } from './render.js';
 import * as P from './place.js';
 import * as PL from './plan.js';
 import { decide } from './review.js';
@@ -557,7 +558,12 @@ async function ensureSplats() {
   const todo = splatList().filter((w) => !GS.keys.includes(w.c.key) && !GS.failed.has(w.c.key));
   if (!todo.length) return;
   if (!GS.group) {
-    T.scene.add(new SparkRenderer({ renderer: T.renderer, preBlurAmount: 0.3, blurAmount: 0, maxStdDev: 3, maxPixelRadius: 2048, enableLod: false }));
+    const settings = splatSettings({
+      mode: params.get('render'), touch: matchMedia('(pointer: coarse)').matches, memory: navigator.deviceMemory, multiple: true,
+    });
+    const spark = new SparkRenderer({ renderer: T.renderer, ...settings });
+    tuneSpark(spark, SplatAccumulator);
+    T.scene.add(spark);
     GS.group = new THREE.Group();
     GS.group.visible = $('#showSplats').checked;
     T.scene.add(GS.group);

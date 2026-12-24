@@ -1229,8 +1229,21 @@ test('walk barriers without a scan outline: where walking stops, closing gaps to
   }
 });
 
-test('splat pages draw with Spark, set up for Brush\'s splats (gaussian-splats-3d drew them smeared)', () => {
+const { splatSettings, tuneSpark, finePicture } = await import('../station/web/render.js');
+test('splat pages draw alike: Spark settings for computers and phones', () => {
   const src = (f) => readFileSync(new URL(f, import.meta.url), 'utf8');
+  assert.equal(src('../app/js/render.js'), src('../station/web/render.js'), 'keep the two static sites in sync');
+  const full = {
+    preBlurAmount: 0.3, blurAmount: 0, maxStdDev: 3.33, minAlpha: 1 / 255, maxPixelRadius: 2048,
+    enableLod: false, clipXY: 3, sortRadial: false, accumExtSplats: true,
+  };
+  const compact = { ...full, accumExtSplats: false };
+  assert.deepEqual(splatSettings({}), full, 'desktop without the device memory API');
+  assert.deepEqual(splatSettings({ memory: 8, mode: 'fast' }), compact);
+  assert.deepEqual(splatSettings({ memory: 4 }), compact);
+  assert.deepEqual(splatSettings({ touch: true }), compact);
+  assert.deepEqual(splatSettings({ touch: true, mode: 'quality' }), full);
+  assert.deepEqual(splatSettings({ multiple: true }), compact);
   const pages = {
     'station/web/viewer.html': src('../station/web/viewer.html'),
     'station/web/building.html + building.js': src('../station/web/building.html') + src('../station/web/building.js'),
@@ -1238,11 +1251,97 @@ test('splat pages draw with Spark, set up for Brush\'s splats (gaussian-splats-3
   };
   for (const [name, page] of Object.entries(pages)) {
     assert.ok(!/@mkkellogg\/gaussian-splats-3d|GaussianSplats3D\./.test(page), `${name} loads gaussian-splats-3d again`);
+    // render.js changes two lines of Spark's own shaders. With another Spark, look at a splat before changing this.
     assert.ok(page.includes('/@sparkjsdev/spark@2.4.0/') && page.includes('/three@0.180.0/build/'), `${name}: Spark 2.4.0 on three 0.180.0, like the others`);
-    assert.match(page, /new SparkRenderer\(\{[^}]*preBlurAmount: 0\.3, blurAmount: 0, maxStdDev: 3, maxPixelRadius: 2048, enableLod: false \}\)/,
-      `${name}: Brush's blur (classic 3DGS), every splat`);
+    assert.match(page, new RegExp(`import \\{ splatSettings, tuneSpark(, finePicture)? \\} from '\\./${name === 'app/view.html' ? 'js/' : ''}render\\.js';`));
+    assert.match(page, /new SparkRenderer\(\{ renderer(?:: T\.renderer)?, \.\.\.settings \}\);\s+tuneSpark\(spark, SplatAccumulator\);/, `${name}: splats facing the viewer`);
     assert.ok(page.includes('new SplatMesh(') && page.includes('extSplats: true'), `${name}: full-precision positions`);
+    if (name.includes('building.js')) {
+      assert.match(page, /splatSettings\(\{\s*mode: params\.get\('render'\)[^}]*multiple: true/);
+      continue;
+    }
+    assert.match(page, /const device = \{ mode: q\.get\('render'\), touch: touchFirst, memory: navigator\.deviceMemory \};\s+const settings = splatSettings\(device\);/);
+    assert.ok(page.includes('const draw = finePicture(THREE, renderer, device);') && page.includes('draw(scene, camera);'), `${name}: finer colours`);
+    assert.ok(!page.includes('renderer.render('), `${name} draws past finePicture`);
   }
+});
+test('splats face the viewer and sort half by depth; another Spark keeps its own way, with a warning', () => {
+  const shape = 'vec2 scaledRenderSize = renderSize * focalAdjustment;';
+  /** One page's start: Spark's renderer made and tuned, then the program for its first splat. */
+  const start = (vertexShader, sorting) => {
+    const spark = { sortRadial: false, material: { vertexShader } }, Acc = { generatorProgram: new Map() }, said = [], warn = console.warn;
+    console.warn = (text) => said.push(text);
+    let ok;
+    try {
+      ok = tuneSpark(spark, Acc);
+      Acc.generatorProgram.set('splats', { shader: sorting });
+    } finally {
+      console.warn = warn;
+    }
+    return { ok, said, spark, vertex: spark.material.vertexShader, sorting: Acc.generatorProgram.get('splats').shader };
+  };
+  const a = start(`before;\n    ${shape}\n    after;`, 'float metric; metric = dot(center, dir_7) + bias; more;');
+  assert.ok(a.ok && a.spark.material.needsUpdate && a.said.length === 0);
+  assert.ok(a.vertex.startsWith('before;') && a.vertex.endsWith(`${shape}\n    after;`), 'added before Spark’s own shape, which stays');
+  assert.ok(a.vertex.includes('viewCenter + corner.x * u + corner.y * v') && a.vertex.includes(String(1388 ** 2)));
+  assert.equal(a.sorting, 'float metric; metric = 0.5 * (dot(center, dir_7) + length(center)) + bias; more;');
+  assert.equal(a.spark.sortRadial, false);
+  for (const text of ['another shader;', `${shape} ${shape}`]) {
+    const b = start(text, 'metric = dot(center, dir) + bias;');
+    assert.ok(!b.ok && b.vertex === text && b.said.length === 1 && /shapes/.test(b.said[0]), 'the vertex shader is left alone');
+  }
+  const c = start(shape, 'metric = other(center);');
+  assert.ok(c.ok && c.sorting === 'metric = other(center);' && c.spark.sortRadial === true && /order/.test(c.said[0]), 'by distance instead');
+});
+test('the finer picture: half floats on computers, 10 bits on phones, straight to the canvas with render=fast', () => {
+  const targets = [];
+  class Any {}
+  const THREE = {
+    RGBAFormat: 'rgba', SRGBColorSpace: 'srgb', NearestFilter: 'nearest', HalfFloatType: 'half', Mesh: Any, PlaneGeometry: Any,
+    ShaderMaterial: Any, Camera: Any, Vector2: Any,
+    Scene: class { add() { return this; } },
+    WebGLRenderTarget: class {
+      constructor(width, height, options) {
+        Object.assign(this, { width, height, options, texture: {}, sized: 0 });
+        targets.push(this);
+      }
+      setSize(width, height) {
+        Object.assign(this, { width, height, sized: this.sized + 1 });
+      }
+    },
+  };
+  const setUp = (device, extensions = ['EXT_color_buffer_float']) => {
+    const steps = [], size = [1280, 800];
+    targets.length = 0;
+    const draw = finePicture(THREE, {
+      extensions: { has: (x) => extensions.includes(x) },
+      getDrawingBufferSize: (v) => ([v.x, v.y] = size),
+      setRenderTarget: (t) => steps.push(t ? 'to the picture' : 'to the canvas'),
+      render: (scene) => steps.push(scene === 'the scene' ? 'scene' : 'copy'),
+    }, device);
+    return { steps, size, target: targets[0], draw: () => draw('the scene', 'the camera') };
+  };
+  const desk = setUp({ memory: 8 });
+  desk.draw();
+  assert.deepEqual(desk.steps, ['to the picture', 'scene', 'to the canvas', 'copy']);
+  assert.equal(desk.target.options.type, 'half');
+  assert.ok(desk.target.isXRRenderTarget && desk.target.options.colorSpace === 'srgb', 'the same colours as on the canvas');
+  desk.draw();
+  assert.deepEqual([desk.target.width, desk.target.height, desk.target.sized], [1280, 800, 1], 'sized once');
+  desk.size[0] = 700;
+  desk.draw();
+  assert.deepEqual([desk.target.width, desk.target.sized], [700, 2], 'follows the window');
+  desk.size[0] = desk.steps.length = 0;
+  desk.draw();
+  assert.deepEqual([desk.steps.length, desk.target.width], [0, 700], 'nothing to draw in a hidden window');
+  for (const [device, extensions] of [[{ touch: true }], [{ memory: 4 }], [{ memory: 8 }, []]]) {
+    const t = setUp(device, extensions).target;
+    assert.deepEqual([t.options.type, t.options.internalFormat], ['UNSIGNED_INT_2_10_10_10_REV', 'RGB10_A2']);
+  }
+  assert.equal(setUp({ touch: true, mode: 'quality' }).target.options.type, 'half');
+  const fast = setUp({ memory: 8, mode: 'fast' });
+  fast.draw();
+  assert.ok(!fast.target && fast.steps.join() === 'scene');
 });
 
 test('station reads camera centres from COLMAP text and binary models alike', () => {

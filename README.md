@@ -463,15 +463,63 @@ or **Edit in SuperSplat** to crop and clean floaters.
 with [Spark](https://sparkjs.dev) 2.4, World Labs' splat renderer for three.js, loaded from jsDelivr. Until November
 2026 they used gaussian-splats-3d 0.4.7, which drew Brush's splats smeared, doubled and hazy: signs that are sharp in
 the photos came out unreadable. Seen from exactly where one of its photos was taken, the H Wing *Elevator entrance*
-splat was about 13 dB off that photo with it (PSNR, as in *Measure quality* below); Spark draws the same file at
-20–21 dB, in line with the 26 dB Brush measured for it. About 2 dB of that is the view-dependent colour, which Spark
-draws from a `.ply`. The pages set Spark up for Brush's splats:
-- Brush's blur: 0.3 px² added to every splat, opacity left alone (classic 3DGS, not the anti-aliased kind).
-- Every splat drawn, with no level-of-detail thinning.
-- Positions at full precision. Half floats are millimetres off a few metres from the scan's origin.
-- Each splat drawn out to 3 standard deviations.
+splat scored about 13 dB with the old renderer (PSNR, as in *Measure quality* below). The first Spark viewer
+scored 20–21 dB on those views. Brush's own evaluation covers a different set of views. Spark can draw
+view-dependent colour from a `.ply`. The smaller SPZ copies keep a single colour per splat.
 
-A self-check keeps the three pages on the same versions and settings.
+Even so, plain walls came out hazy and stained. Training compares pictures 35° high, and Spark, like Brush, flattens
+each splat onto the screen, which is close enough inside such a frame. The viewers show 50°, and 70° when you walk.
+There a big splat off to one side spreads over the middle as haze, or hits Spark's size limit and leaves a stain. So
+the pages now change how Spark draws (`render.js`, December 2026; no splat needs processing again):
+
+- **Each splat faces you.** It lies on a plane across the line of sight, so it covers the same part of the room
+  wherever the camera points.
+- **Drawn in order half of depth, half of distance.** Brush sorts by depth, but that's only right for a camera
+  pointing the way the photo did, and the picture shifts with every turn. Distance stays the same as you turn. Half
+  of each scored best on photos kept out of training, and stays calm.
+- **Brush's blur, in the photos' pixels:** 0.3 px² on every splat, opacity left alone (classic 3DGS, not the
+  anti-aliased kind). Where the view's pixels are coarser than the photos', each splat is also averaged over them.
+- **Finer colours than the screen's.** Dozens of faint splats lie over every pixel of a plain wall. Added up in the
+  screen's 8 bits, each of them is rounded and the wall comes out mottled. Computers add them up in half floats and
+  phones in 10 bits, and the finished picture is copied to the screen. The building map draws straight to the screen.
+- Every splat drawn, out to where Brush stops drawing it (3.33 standard deviations), with no level-of-detail
+  thinning. A wide one is kept until its centre is well outside the picture (`clipXY` 3): it can still cover part of a
+  wall you see.
+- The input mesh keeps full-precision positions. On computers the single-scan viewers also keep extended precision in
+  Spark's intermediate buffers. The building map saves memory here as it draws several scans.
+
+Touch-first devices and devices reporting at most 4 GB of memory get the 10-bit picture and the compact buffers; the
+rest is the same everywhere. For a computer that struggles, add `&render=fast` to a viewer link: compact buffers, drawn
+straight to the screen. `&render=quality` gives a phone what computers get. The shared page's Full detail button
+independently controls which copy it downloads.
+
+Two of these change a line of Spark's own shaders, so the pages stay on Spark 2.4.0. If those lines aren't there, they
+fall back to Spark's own shapes, or to sorting by distance, and say so in the browser's console: look at a splat before
+moving to another Spark. Self-checks keep the two `render.js` files and the three pages in sync.
+
+Measured on six scans: 60 photos, each compared with what the viewer shows from the same place, straight ahead and
+turned up to 45° away (300 walking views, 240 orbit views). The score is PSNR in dB over the part of the view the photo
+covers, after matching each colour's overall brightness, because the phone's exposure drifts from photo to photo.
+*Before* is the viewer of November 2026. 466 of the 540 views score higher, and 520 are closer in structure (local
+contrast and edges).
+
+| Scan | Photos | Walking, before | Walking, now | Orbit, before | Orbit, now |
+|---|---|---:|---:|---:|---:|
+| H Wing, Elevator entrance | kept out of training | 24.30 | 25.64 | 24.51 | 25.58 |
+| Next to stair exit | kept out of training | 25.57 | 26.64 | 25.70 | 26.41 |
+| C42 | trained on | 24.20 | 25.76 | 24.74 | 25.88 |
+| Fancy room | trained on | 26.67 | 28.62 | 27.35 | 28.54 |
+| Shake smart | trained on | 26.40 | 27.36 | 26.60 | 27.20 |
+| Tezt7 | trained on | 25.39 | 28.80 | 26.35 | 28.43 |
+| All | | 25.42 | 27.14 | 25.88 | 27.01 |
+
+Copying Brush's flattening and order exactly isn't better. On the photos kept out of training, walking, it scores 27.6 dB
+straight ahead (26.4 facing the viewer) but 25.2 once the view turns (26.9). Tests against photos in their own narrow
+frame, or against photos trained on, miss this.
+
+Speed: on an RTX 5080 at 3840 × 1960 a frame takes about 7 ms (5 before). On the small AMD graphics in this PC's
+processor, walking in the H Wing scan went from about 15 to 20 frames a second standing still, and from 13 to 15 while
+turning. The Pixel hasn't been timed yet.
 
 No renderer can add detail the photos never had. The phone's AR camera frames are 1920 × 860, so from 2–4 m a pixel
 covers 2–3 mm of wall, and small print isn't legible even in the photos. For a sign that matters, use **Close-up** in
@@ -849,6 +897,9 @@ Not yet tested, because it needs real hardware: a live ARCore session on your Pi
 - Photo matching (2.2) was tuned on rendered scenes. Real hallways have exposure changes, motion blur and
   identical doors. If re-aligning in a real hallway still struggles, the capture's `alignLog` in the export
   records each lock with its photo score, which says whether the threshold needs moving.
+- **Splats on the phone since December 2026**: the club site's page now blends in 10 bits and draws every splat facing
+  you. Emulated phone sizes on a PC look right; on the Pixel, see whether walking is as smooth as before. If it
+  isn't, add `&render=fast` to the link and compare.
 - **Scans in parts on the Pixel**: lose tracking on purpose at a blank wall (or cover the camera for a few
   seconds and turn), tap *Keep scanning (new part)*, take the overlap photos, and check that SplatStation's log
   says both parts were joined. Also how often "Plain wall: get the corner or the floor in view" shows in a plain

@@ -122,7 +122,8 @@
   <script type="module">
     import * as THREE from 'three';
     import { OrbitControls } from 'three/addons/controls/OrbitControls.js';
-    import { SparkRenderer, SplatMesh, SplatFileType } from '@sparkjsdev/spark';
+    import { SparkRenderer, SplatAccumulator, SplatMesh, SplatFileType } from '@sparkjsdev/spark';
+    import { splatSettings, tuneSpark, finePicture } from './render.js';
     import { decodeMap, Walker, toScene, toWalk, barrierWalls, FLOOR, BLOCK } from './walk.js';
 
     const $ = (id) => document.getElementById(id);
@@ -162,11 +163,8 @@
     }
 
     // ------------------------------------------------------------------ splat
-    // Spark (World Labs' splat renderer for three.js) draws the splat. gaussian-splats-3d, used until Nov 2026, drew
-    // Brush's splats smeared and doubled: seen from where one of its own photos was taken it was 13 dB off the photo,
-    // Spark 21–22 dB, as Brush itself draws it (README, "How the splats are drawn"). Set up for Brush's splats: its
-    // blur (0.3 px² added to every splat, opacity unchanged: classic 3DGS, not the anti-aliased kind), every splat
-    // (no level-of-detail thinning), full-precision positions, each splat out to 3 standard deviations.
+    // Spark (World Labs' splat renderer for three.js) draws the splat, set up for Brush's splats and with each splat
+    // facing the viewer (render.js; the reasons are in the README, "How the splats are drawn").
     const renderer = new THREE.WebGLRenderer({ antialias: false });
     renderer.setPixelRatio(Math.min(2, devicePixelRatio || 1));
     renderer.setSize(innerWidth, innerHeight);
@@ -174,7 +172,12 @@
     document.body.prepend(renderer.domElement); // under the bar, panels and messages
     const scene = new THREE.Scene();
     const camera = new THREE.PerspectiveCamera(BASE_FOV, innerWidth / innerHeight, 0.03, 2000);
-    scene.add(new SparkRenderer({ renderer, preBlurAmount: 0.3, blurAmount: 0, maxStdDev: 3, maxPixelRadius: 2048, enableLod: false }));
+    const device = { mode: q.get('render'), touch: touchFirst, memory: navigator.deviceMemory };
+    const settings = splatSettings(device);
+    const spark = new SparkRenderer({ renderer, ...settings });
+    tuneSpark(spark, SplatAccumulator);
+    scene.add(spark);
+    const draw = finePicture(THREE, renderer, device);
     addEventListener('resize', () => {
       renderer.setSize(innerWidth, innerHeight);
       camera.aspect = innerWidth / innerHeight;
@@ -974,7 +977,7 @@
       last = now;
       if (walk.on) stepWalk(dt);
       else if (orbit) orbit.update();
-      renderer.render(scene, camera);
+      draw(scene, camera);
     }
     requestAnimationFrame(frame);
 

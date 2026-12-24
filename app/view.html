@@ -83,7 +83,8 @@
   <script type="module">
     import * as THREE from 'three';
     import { OrbitControls } from 'three/addons/controls/OrbitControls.js';
-    import { SparkRenderer, SplatMesh, SplatFileType } from '@sparkjsdev/spark';
+    import { SparkRenderer, SplatAccumulator, SplatMesh, SplatFileType } from '@sparkjsdev/spark';
+    import { splatSettings, tuneSpark, finePicture } from './js/render.js';
     import { decodeMap, Walker, toScene, toWalk, barrierWalls, FLOOR, BLOCK } from './js/walk.js';
 
     const $ = (id) => document.getElementById(id);
@@ -138,8 +139,8 @@
     let walkMap = null; // the decoded walk map, on its way (a promise) once the splat is shown
     const BASE_FOV = 50;
 
-    // Spark draws the splat, set up for Brush's splats as in SplatStation's viewer (station/web/viewer.html says why
-    // and how). The camera is this page's: looking around and walking are its own.
+    // Spark draws the splat, set up as in SplatStation's viewer (js/render.js, the same file there). The camera is this
+    // page's: looking around and walking are its own.
     const renderer = new THREE.WebGLRenderer({ antialias: false });
     renderer.setPixelRatio(Math.min(2, devicePixelRatio || 1));
     renderer.setClearColor(0x111315);
@@ -148,7 +149,12 @@
     document.body.prepend(renderer.domElement); // under the bar and messages
     const scene = new THREE.Scene();
     const camera = new THREE.PerspectiveCamera(BASE_FOV, innerWidth / innerHeight, 0.03, 2000);
-    scene.add(new SparkRenderer({ renderer, preBlurAmount: 0.3, blurAmount: 0, maxStdDev: 3, maxPixelRadius: 2048, enableLod: false }));
+    const device = { mode: q.get('render'), touch: touchFirst, memory: navigator.deviceMemory };
+    const settings = splatSettings(device);
+    const spark = new SparkRenderer({ renderer, ...settings });
+    tuneSpark(spark, SplatAccumulator);
+    scene.add(spark);
+    const draw = finePicture(THREE, renderer, device);
     addEventListener('resize', () => {
       renderer.setSize(innerWidth, innerHeight);
       camera.aspect = innerWidth / innerHeight;
@@ -605,7 +611,7 @@
       last = now;
       if (walk.on) stepWalk(dt);
       else if (orbit) orbit.update();
-      renderer.render(scene, camera);
+      draw(scene, camera);
     }
     requestAnimationFrame(frame);
 
