@@ -6,7 +6,7 @@
  "room": "Shake smart",
  "level": "-1",
  "captured": "2026-12-08T00:54:28.447Z",
- "published": "2026-12-08T01:33:06.438Z",
+ "published": "2026-12-25T00:14:11.189Z",
  "photos": 1315,
  "splats": 1336184,
  "original": 1516882,
@@ -14,12 +14,12 @@
   "full": {
    "file": "scene.spz",
    "splats": 1336184,
-   "bytes": 21622883
+   "bytes": 21378525
   },
   "light": {
    "file": "scene.light.spz",
-   "splats": 798703,
-   "bytes": 12935296
+   "splats": 800000,
+   "bytes": 12810138
   }
  },
  "thumb": "thumb.jpg",
