@@ -23,9 +23,9 @@
 
 import {
   XF_ID, xf as makeXf, xfPoints, xfInverse, xfPose, xfApply, xfApplyDir, xfDelta, xfCompose, xfFromPoses, xfIsIdentity,
-  FloorPlan, solveAlignment, checkAlignment, fitsWell, sureOf, keepOpen, icp, blurOf, putRight, mapFloor, poolLive, poseHeading, photoScore, slideSearch, settleByPhoto, fitStats, SHOWN, SURELY,
+  floorPlanSteps, solveSteps, checkSteps, fitsWell, sureOf, keepOpen, icp, blurOf, putRight, mapFloor, flatFloor, floorOf, isBelow, poolLive, poseHeading, photoScore, slideSteps, settleSteps, fitStats, SHOWN, SURELY,
 } from '../core/align.js';
-import { lookAlikes } from '../core/photomatch.js';
+import { lookAlikes, filterSteps } from '../core/photomatch.js';
 import { DEG, v3, posePosition, rotationDelta, carryOn } from '../core/math.js';
 
 const SEARCH_INTERVAL = 0.8; // s between solves while searching
@@ -43,7 +43,7 @@ const BLINK = 1; // s of it that ARCore usually bridges by itself
 const GAIN = 0.12; // how much better the view has to fit elsewhere (shares of its points on the map) to be off here
 const SURE = 4; // and how clearly its surfaces have to be off, next to the depth's own error (sureOf in align.js)
 const CLEAR = 10; // so clearly that the same view a second later will do to confirm it
-const HIGHER = 1.2; // m the phone may be higher or lower than it seems, after a loss with nothing but walls in view
+const HIGHER = 1.2; // m the phone may be higher or lower than it seems, after a loss with no floor in view
 const MIN_MAP = 150; // solid voxels: below this there's nothing to match a view with
 const GIVE_UP = 12; // s the view may take to match after a loss before a new part starts
 const NEARLY = 4; // s more when the view fits somewhere by then, only not for sure yet
@@ -51,8 +51,13 @@ const BLIP = 0.3; // s without a pose that the phone's own motion bridges
 const STALL = 1; // s without any frame (another app on screen, say): as good as lost
 const TRACK = 0.3; // s of poses remembered, for how the phone was moving
 const TOO_FAST = 2; // m/s: nobody scans at a run, so the pose is sliding away
-const BG_INTERVAL = 2.5; // s between background solves (each takes ~50-300 ms on the main thread)
+const BG_INTERVAL = 2.5; // s between background solves
 const BG_MIN = 6; // depth frames from different spots before a background solve is worth trying
+// ms of a camera frame that checks and solves may take, while photos wait for them and while they don't. One solve is
+// 100 to 300 ms of work on a PC and some three times that on a phone: in one go, the picture would stand still. Where
+// even that share makes the phone miss the next frame (LATE ms from one to the next), it takes more than half of two.
+export const SLICE = { waiting: 20, late: 36, scanning: 10 };
+const LATE = 45;
 
 /**
  * How far a phone in the hand can stray in `gap` seconds from the steady motion it had (v m/s, w degrees/s):
@@ -77,7 +82,10 @@ export class Relocalizer {
     this.clock = []; // [t, voxel frame id] at each map update
     this.track = []; // the latest poses {t, pose} (AR frame)
     this.lossT = null; // when tracking was lost
-    this.busy = 0; // s the last solve took: the frames missed meanwhile are no loss
+    this.work = null; // the check or solve that's under way: {steps, from} (_goOn)
+    this.busy = 0; // s the last frame's share of it took: the frames missed meanwhile are no loss
+    this.ticked = 0; // when that was (performance.now())
+    this.long = 0; // frames that still get a longer share
     this.gen = 0; // counts changes of the AR frame itself
     this.before = []; // the alignments before the latest jumps, newest first
     this.jumps = []; // when those were
@@ -85,7 +93,7 @@ export class Relocalizer {
     this.since = 0; // the map as it was (a voxel frame id) when the view first didn't fit it, or 0
     this.fine = 0; // the map was right up to here (a voxel frame id): the view last fitted it well then
     this.loose = null; // a place known only roughly: {frames, tries, need}, depth from different spots since then (_settle)
-    this.guessed = false; // so is the height: no floor or ceiling was in view where the phone was found after a loss (_otherHeight)
+    this.guessed = null; // the height is a guess: no floor was in view where the phone was found after a loss (_heightGuess)
     this.lastDrift = 0;
     this.misses = 0;
     // How rough this phone's depth is (align.js blurOf): learned from how well it fits the map while tracking is fine.
@@ -252,29 +260,73 @@ export class Relocalizer {
     while (this.clock.length > 2 && this.clock[1][0] < t - OLD_MAP - 2) this.clock.shift();
   }
 
-  /** Per frame: run checks and solves when they're due. Returns an event or null. */
+  /** Per frame: goes on with the checks and solves that are due, a slice at a time. Returns an event or null. */
   tick(t) {
     const t0 = performance.now();
-    const ev = this._tick(t);
+    const ev = this._tick(t, t0 + this._share(t0));
     this.busy = (performance.now() - t0) / 1000;
     return ev;
   }
 
-  _tick(t) {
+  /** How much of this frame (ms) checks and solves may take. */
+  _share(t0) {
+    const late = this.work && t0 - this.ticked > LATE;
+    this.ticked = t0;
+    if (!this.mode) return SLICE.scanning;
+    // Every tenth is a short one again, to see whether the next frame still comes late after it.
+    if (this.long > 0) this.long--;
+    else if (late) this.long = 9;
+    return this.long > 0 ? SLICE.late : SLICE.waiting;
+  }
+
+  _tick(t, until) {
     if (this.pending) {
       const ev = this.pending;
       this.pending = null;
       return ev;
     }
-    if (this.mode === 'check') return this._tickCheck(t);
-    if (this.mode === 'search') return this._tickSearch(t);
+    const st = this.state;
+    if (this.mode === 'check') {
+      // The clock stops while the scan is paused: the phone may be lying on a table.
+      if (this.s.paused) st.t0 += t - st.lastT;
+      st.lastT = t;
+    }
+    const ev = this._goOn(t, until);
+    // (What's under way when the time is up may still find the place.)
+    if (ev || this.mode !== 'check' || this.work || t - st.t0 <= GIVE_UP) return ev;
+    // Something fits already: a moment more to be sure of it.
+    const guess = this._bestGuess();
+    return !guess || t - st.t0 > GIVE_UP + NEARLY ? this._newPart(t, guess) : null;
+  }
+
+  /**
+   * What's due goes on until it's done or the time is up (`until`, on performance.now()'s clock), and carries on there in
+   * the next frame. When what it started from has changed since then (the AR frame jumped, say), it's dropped.
+   */
+  _goOn(t, until) {
+    if (this.s.paused && !this.mode) return null;
+    const from = [this.mode, this.state, this.bg, this.gen, this.xf];
+    if (this.work && this.work.from.some((v, i) => v !== from[i])) this.work = null;
+    if (!this.work) this.work = { steps: this._due(t), from };
+    const { steps } = this.work;
+    let r = steps.next();
+    while (!r.done && performance.now() < until) r = steps.next();
+    if (!r.done) return null;
+    this.work = null;
+    return r.value;
+  }
+
+  /** The checks and solves that are due at time t, as steps (align.js finish). */
+  * _due(t) {
+    if (this.mode === 'check') return (yield* this._tryGuesses(t)) || (yield* this._searchNear(t));
+    if (this.mode === 'search') return yield* this._tickSearch(t);
     if (this.bg && this.s.recording) {
-      const ev = this._tickBg(t);
+      const ev = yield* this._tickBg(t);
       if (ev) return ev;
     }
     if (t - this.lastDrift > DRIFT_INTERVAL && this.s.recording && !this.s.paused) {
       this.lastDrift = t;
-      return this._driftCheck(t);
+      return yield* this._driftCheck(t);
     }
     return null;
   }
@@ -394,35 +446,23 @@ export class Relocalizer {
     };
   }
 
-  _tickCheck(t) {
-    const st = this.state;
-    // The clock stops while the scan is paused: the phone may be lying on a table.
-    if (this.s.paused) st.t0 += t - st.lastT;
-    st.lastT = t;
-    const ev = this._tryGuesses(t) || this._searchNear(t);
-    if (ev) return ev;
-    if (t - st.t0 <= GIVE_UP) return null;
-    // Something fits already: a moment more to be sure of it.
-    const guess = this._bestGuess();
-    return !guess || t - st.t0 > GIVE_UP + NEARLY ? this._newPart(t, guess) : null;
-  }
-
   /**
    * Did nothing move after all? The latest depth, from any view (held still is fine), against the map under each
    * guess. ARCore's own answer is taken when the view fits it: if the last pose agrees, close by is enough.
    */
-  _tryGuesses(t) {
+  * _tryGuesses(t) {
     const st = this.state;
     if (st.all.length < 4 || t - st.lastTry < 0.5) return null;
     st.lastTry = t;
     const frames = st.all.slice(), at = posePosition(frames[frames.length - 1].pose);
     for (const h of st.hyps) {
       // ICP held near the guess: along a plain hallway the walls fit anywhere, so depth alone mustn't move it.
-      const r = checkAlignment(this.map, frames, h.xf, null, h.xf, this.rough);
+      const r = yield* checkSteps(this.map, frames, h.xf, null, h.xf, this.rough);
       h.fit = r.enough ? r : null;
       if (r.enough ? (r.through0 > 0.25 && r.through > 0.15) || r.inlierFrac < 0.45 : r.visN0 >= 40 && r.through0 > 0.5) h.bad = true;
     }
     const kept = st.hyps[0], r = kept.fit, photo = this._photo();
+    if (r && photo) yield* filterSteps(photo);
     const ph = r && photo ? photoScore(photo, r.xf, 1) : null;
     if (!r || !fitsWell(r, ph)) return null;
     const d = r.delta, off = (st.agree ? 2 : 1) * Math.min(r.slack, VAGUE);
@@ -431,7 +471,7 @@ export class Relocalizer {
     if (ph != null) {
       if (ph < (st.agree ? 0.35 : 0.5)) return null; // the photos taken here look different
       // Coordinates a hand or two off still look about right: not when the photos agree clearly better next to them.
-      const by = settleByPhoto(photo, [r.xf], r.xf, null), e = xfDelta(r.xf, by.xf, at);
+      const by = yield* settleSteps(photo, [r.xf], r.xf, null), e = xfDelta(r.xf, by.xf, at);
       if (by.score > ph + 0.06 && (e.dist > 0.12 || e.yaw > 4)) return null;
     }
     // Everything in view a long way off: that could as well be a hand's breadth or two from here.
@@ -444,7 +484,7 @@ export class Relocalizer {
       if (!st.heading && st.lostFor > BLINK && (r.weakDir || r.upright < 0.5)) return null;
     } else if (r.weakDir && (!st.agree || (!st.heading && st.lostFor > BLINK))) {
       if (r.flat) return null; // ceilings and floors repeat both ways
-      const sl = slideSearch(photo, r.xf, r.weakDir, [-2, 2], { lift: r.weakHeight ? 0.2 : 0 });
+      const sl = yield* slideSteps(photo, r.xf, r.weakDir, [-2, 2], { lift: r.weakHeight ? 0.2 : 0 });
       if (!(sl && sl.score >= 0.6 && sl.score - sl.second >= 0.15 && Math.abs(sl.s) < 0.06)) return null;
     }
     return this._found(d.dist > 0.05 || d.yaw > 1.2 ? r.xf : kept.xf, t, r.slack, r.weakHeight, { photo: ph == null ? undefined : +ph.toFixed(2) });
@@ -458,23 +498,25 @@ export class Relocalizer {
    * Otherwise it has to be closer still and hold from another view (a phone held still sees the same bit of wall every
    * time, wrong as it may be), three times over when everything in view is far off.
    */
-  _searchNear(t) {
+  * _searchNear(t) {
     const st = this.state;
     if (st.all.length < 5 || t - st.lastSolve < SEARCH_INTERVAL) return null;
     st.lastSolve = t;
     const vm = this.map;
     if (!st.plan || st.planVer !== vm.version) {
-      st.plan = new FloorPlan(vm, this._scanFloor());
+      st.plan = yield* floorPlanSteps(vm, this._scanFloor());
       st.planVer = vm.version;
+      yield;
     }
-    const frames = st.frames.length >= 5 ? st.frames.slice(-12) : st.all.slice();
+    const frames = st.frames.length >= 5 ? st.frames.slice(-12) : st.all.slice(), { pose } = st.all[st.all.length - 1], at = posePosition(pose);
     const reach = Math.min(10, 1.5 + 1.5 * st.lostFor); // m the phone can have gone meanwhile
     const all = { xf: st.hyps[st.hyps.length - 1].xf, radius: reach + 3, yawRange: 180 };
-    const shots = this._photo(), can = { p: st.from, r: reach + v3.dist(posePosition(st.all[st.all.length - 1].pose), st.back) }, looks = this._looks(shots, can);
+    const shots = this._photo(), can = { p: st.from, r: reach + v3.dist(at, st.back) }, looks = this._looks(shots, can);
     const priors = st.lastOk ? [{ xf: st.lastOk, radius: 0.6, yawRange: 10 }, all]
       : st.tries % 3 === 2 ? [all] : st.tries % 3 === 1 && looks.length ? [] : st.hyps.map((h) => ({ xf: h.xf, radius: 2, yawRange: 45 }));
     st.tries++;
-    const r = solveAlignment(vm, frames, {
+    yield;
+    const r = yield* solveSteps(vm, frames, {
       plan: st.plan, floorY: this._scanFloor(), priors, guesses: [st.lastOk, ...st.hyps.map((h) => h.xf)].filter(Boolean).slice(0, 4), looks, near: can, global: false, photo: shots, rough: this.rough,
     });
     st.status = r.status;
@@ -483,11 +525,11 @@ export class Relocalizer {
     st.slack = r.slack;
     const could = r.xf && v3.dist(xfApply(r.xf, st.back), st.from) < reach;
     if (could && r.confidence >= 0.45 && (!st.near || r.confidence > st.near.confidence)) st.near = { xf: r.xf, confidence: r.confidence, photo: r.metrics.photo };
-    if (!r.ok || !could || this._doubtful(r)) {
+    if (!r.ok || !could || this._doubtful(r, at)) {
       st.lastOk = null;
       return null;
     }
-    const at = this._liveCentre(st), pose = st.all[st.all.length - 1].pose, slack = Math.min(r.slack, VAGUE);
+    const slack = Math.min(r.slack, VAGUE);
     const again = st.lastOk && near(st.lastOk, r.xf, at, 0.08 * slack, 2 * slack);
     const photo = Math.max(singledOut(r.metrics), (again && st.okPhoto) || 0);
     if (!again) st.okPose = pose;
@@ -510,8 +552,8 @@ export class Relocalizer {
    * The view fits somewhere, but where the phone should be it fits as well, or the place is a long way from there:
    * rooms and hallways repeat, so only a clear photo match settles that.
    */
-  _doubtful(r) {
-    const st = this.state, at = this._liveCentre(st), { photo, photoPeak } = r.metrics;
+  _doubtful(r, at) {
+    const st = this.state, { photo, photoPeak } = r.metrics;
     if (singledOut(r.metrics) >= SURELY || (photo >= 0.8 && !(photoPeak < 0.3))) return false;
     if (!st.hyps.some((h) => near(h.xf, r.xf, at, 2, 60))) return true;
     return st.hyps.some((h) => !h.bad && h.fit && fitsWell(h.fit) && !near(h.fit.xf, r.xf, at, 0.4, 8));
@@ -526,7 +568,7 @@ export class Relocalizer {
     this.xf = x;
     this.log.push({ t, kind: st.reason, cm, deg: +xfDelta(x, kept, at).yaw.toFixed(1), took: +(t - st.t0).toFixed(1), lost: +st.lostFor.toFixed(1), ...how });
     this._end();
-    this.guessed = guessed;
+    this.guessed = guessed ? this._heightGuess(at) : null;
     if (x !== kept && slack > LOOSE) this._doubt(this.map.frameId, HUNCH);
     return cm <= 15 ? { type: 'trackingBack', reason: 'lost' } : { type: 'corrected', cm, reason: 'lost' };
   }
@@ -580,17 +622,27 @@ export class Relocalizer {
    * After a jump, the alignment before it is tried as well. Tracking never stopped, so a view that fits nowhere (a
    * door that was shut is open now) doesn't stop the scan either.
    */
-  _driftCheck(t) {
+  * _driftCheck(t) {
     if (this.recent.length < 4 || this._mapSize() < 300) return null;
     // Only the map as it was a few seconds ago: the latest depth is already in it. While the view doesn't fit,
     // nothing newer counts either: it may have been added out of place.
     let cutoff = this.since;
     if (!cutoff) for (const [ct, id] of this.clock) if (ct <= t - OLD_MAP) cutoff = id;
     if (!cutoff) return null;
-    const frames = this.recent.slice(-4), at = posePosition(frames[3].pose), old = this.map.asOf(cutoff, xfApply(this.xf, at));
-    const check = (x) => ({ x, ...checkAlignment(old, frames, x, null, x, this.rough) });
-    let r = check(this.xf);
-    if (this._learn(r)) r = check(this.xf);
+    const frames = this.recent.slice(-4), { pose } = frames[3], at = posePosition(pose), old = this.map.asOf(cutoff, xfApply(this.xf, at)), me = this;
+    const check = function* (x) { return { x, ...(yield* checkSteps(old, frames, x, null, x, me.rough)) }; };
+    yield;
+    const level = this.guessed ? yield* this._byFloor(old, frames, t) : null;
+    // What was mapped since the phone was found is as much too high or too low. (Before that, it was right.)
+    const height = (x, sure, apart) => {
+      const { id } = this.guessed;
+      this.since = this.map.keepFrom = Math.min(cutoff, id);
+      this.fine = id;
+      return this._offset(x, pose, t, sure, apart);
+    };
+    if (level) return height(level.xf, level.sure, 0.5);
+    let r = yield* check(this.xf);
+    if (this._learn(r)) r = yield* check(this.xf);
     // How much better than the alignment as it is. ICP often wanders off a right one, as it fits as well there;
     // from a wrong one, the right place fits a lot better.
     const gain = (k) => (r.enough ? k.inlierFrac - r.inlierFrac0 + k.close - r.close0 : 1);
@@ -602,25 +654,21 @@ export class Relocalizer {
     const sure = (k, x) => sureOf(k.info, this.xf, x);
     const fits = (k) => good(k) && still(k) && sure(k, k.x) >= SURE;
     // Where it fitted a moment ago, if it still does.
-    const again = () => {
-      const k = this.sign ? check(this.sign.xf) : null;
-      return k && fits(k) ? { x: this._alongWall(this.sign.xf, k.weakDir, t), sure: sure(k, k.x) } : null;
+    const again = function* () {
+      const k = me.sign ? yield* check(me.sign.xf) : null;
+      return k && fits(k) ? { x: yield* me._alongWall(me.sign.xf, k.weakDir, t), sure: sure(k, k.x) } : null;
     };
     // Nothing of the older map in view here (and it isn't being looked through either): nothing to tell.
     if (!r.enough && !(r.visN0 >= 40 && r.through0 > 0.3)) {
-      const same = again();
-      return this._unfit(same && same.x, t, at, same && same.sure);
+      const same = yield* again();
+      return this._unfit(same && same.x, t, pose, same && same.sure);
     }
     if (r.enough && r.through0 <= 0.3 && (still(r) ? r.inlierFrac0 >= 0.5 || good(r) : r.inlierFrac0 >= 0.5 && gain(r) < GAIN)) {
       this.misses = 0;
-      const x = this.guessed && r.enough && !fitsWell(r) ? this._otherHeight(old, frames) : null, k = x && check(x), y = k && k.enough && fitsWell(k) ? check(k.xf) : null;
-      if (y && y.enough && fitsWell(y) && still(y) && sure(y, y.x) >= SURE) {
-        this.since = this.map.keepFrom = cutoff;
-        return this._offset(y.x, at, t, sure(y, y.x));
-      }
-      if (!r.weakHeight && fitsWell(r) && still(r)) this.guessed = false;
+      const G = this.guessed, x = G && !G.seen && !fitsWell(r) ? yield* this._otherHeight(old, frames) : null, k = x && (yield* check(x)), y = k && k.enough && fitsWell(k) ? yield* check(k.xf) : null;
+      if (y && y.enough && !y.weakHeight && fitsWell(y) && still(y) && sure(y, y.x) >= SURE) return height(y.x, SURE);
       if (!this.loose && !inPlace(r) && fitsWell(r) && sure(r, r.xf) >= HUNCH) this._doubt(cutoff, SURE + 1);
-      if (this.loose) return this._settle(old, at, t);
+      if (this.loose) return yield* this._settle(old, at, t);
       // What was mapped while it was off counts only once a view fits well with nothing left open: the place along a
       // wall may still be wrong.
       if (!r.weakDir && r.close0 >= 0.6 && r.through0 <= 0.1) {
@@ -628,49 +676,108 @@ export class Relocalizer {
         this.fine = this.map.frameId;
       }
       // It fits. So may the alignment from before a jump, in front of a plain wall: the photos can tell, else later.
-      const same = this.before.filter((x) => {
-        const k = check(x);
-        return k.enough && fitsWell(k) && still(k);
-      });
+      const same = [];
+      for (const b of this.before) {
+        const q = yield* check(b);
+        if (q.enough && fitsWell(q) && still(q)) same.push(b);
+      }
       if (!same.length && !r.weakDir) this.before = [];
-      return this._offset(same.length && !r.flat ? this._byPhoto(same, t) : null, at, t);
+      return this._offset(same.length && !r.flat ? yield* this._byPhoto(same, t) : null, pose, t);
     }
     this.since = this.map.keepFrom = cutoff;
     // Along a plain wall or a hallway a view fits anywhere. Then the phone is about where it seems to be, unless it
     // fits less well there or the photos clearly say it's the other place.
-    const settled = (x) => {
-      const k = check(x), y = keepOpen(x, this.xf, frames[3].pose, k);
+    const settled = function* (x) {
+      const k = yield* check(x), y = keepOpen(x, me.xf, pose, k);
       if (near(x, y, at, 0.05, 1)) return x;
-      const b = check(y);
+      const b = yield* check(y);
       if (!b.enough || b.through > Math.max(0.12, k.through) || b.inlierFrac + b.close < k.inlierFrac + k.close - 0.05) return x;
-      const photo = this._photo(t), there = photo ? photoScore(photo, x, 2) : null, here = photo ? photoScore(photo, b.xf, 2) : null;
+      const photo = me._photo(t);
+      if (photo) yield* filterSteps(photo);
+      const there = photo ? photoScore(photo, x, 2) : null, here = photo ? photoScore(photo, b.xf, 2) : null;
       return there != null && there >= (here == null ? 0.8 : here + 0.25) ? x : b.xf;
     };
     // What fits instead: the alignment from before a jump, one close by, the one seen a moment ago, or further off.
-    const before = this.before.map(check).find(fits);
-    if (before) return this._offset(before.x, at, t, sure(before, before.x));
-    if (good(r) && sure(r, r.xf) >= SURE && r.delta.dist < 0.6 && r.delta.yaw < 20) return this._offset(this._alongWall(settled(r.xf), r.weakDir, t), at, t, sure(r, r.xf));
-    const same = again();
-    if (same && same.x) return this._offset(same.x, at, t, same.sure);
-    const found = this.misses % 2 === 1 ? this._searchDrift(old, at, t) : null, far = found && settled(found);
-    const k = far && check(far);
-    return this._unfit(k && good(k) && sure(k, far) >= SURE ? far : null, t, at, k && sure(k, far));
+    for (const b of this.before) {
+      const q = yield* check(b);
+      if (fits(q)) return this._offset(b, pose, t, sure(q, b));
+    }
+    if (good(r) && sure(r, r.xf) >= SURE && r.delta.dist < 0.6 && r.delta.yaw < 20) return this._offset(yield* this._alongWall(yield* settled(r.xf), r.weakDir, t), pose, t, sure(r, r.xf));
+    const same = yield* again();
+    if (same && same.x) return this._offset(same.x, pose, t, same.sure);
+    const found = this.misses % 2 === 1 ? yield* this._searchDrift(old, at, t) : null, far = found && (yield* settled(found));
+    const k = far && (yield* check(far));
+    return this._unfit(k && good(k) && sure(k, far) >= SURE ? far : null, t, pose, k && sure(k, far));
   }
 
   /**
-   * Walls fit at any height: after a loss in front of one, the height may have been a guess. Then the floor (or the
-   * ceiling) lies in the open once it comes into view. At which height does all of it fit? null: at none better than now.
+   * Walls fit at any height, so where the phone was found in front of one (`at`, AR frame) its height may be a guess.
+   * What settles it later: the floor there, as it was mapped before, else the outline's (null without either).
    */
-  _otherHeight(old, frames) {
+  _heightGuess(at) {
+    const p = xfApply(this.xf, at), { frameId } = this.map, b = this.s.own ? null : this.s.bounds;
+    const floor = flatFloor(this.map.asOf(frameId, p, 5)) ?? (b && b.poly ? b.floorY : null);
+    return { floor, at: p, id: frameId, seen: 0 };
+  }
+
+  /**
+   * The floor in view tells how high the phone is: it's as much too high or too low as the floor seems to be.
+   * @returns {{xf, sure}|null} the alignment at the right height; null when it has that, or nothing tells
+   */
+  * _byFloor(old, frames, t) {
+    const G = this.guessed, live = poolLive(frames, 0.1, 800), P = live.pts, { yaw, t: [tx, ty, tz] } = this.xf, ys = [];
+    if (v3.dist(xfApply(this.xf, posePosition(frames[frames.length - 1].pose)), G.at) > 8) this.guessed = null; // the floor may be another one here
+    // Further off, depth is too rough to tell.
+    const close = (i) => live.far[i / 3] < 16;
+    for (let i = 0; i < P.length; i += 3) if (close(i)) ys.push(P[i + 1]);
+    const low = floorOf(ys);
+    if (!this.guessed || G.floor == null || low == null || !isBelow(low, live.camY)) return null;
+    // The lowest bit of a wall in view passes for one as well, but the wall goes on right above it.
+    const on = [], over = new Set(), spot = (i) => `${Math.round(P[i] / 0.2)},${Math.round(P[i + 2] / 0.2)}`;
+    let below = 0;
+    for (let i = 0; i < P.length; i += 3) {
+      const d = P[i + 1] - low;
+      if (d < -0.15) below++;
+      else if (d < 0.08 && close(i)) on.push(i);
+      else if (d > 0.25 && d < 0.7) over.add(spot(i));
+    }
+    if (on.filter((i) => over.has(spot(i))).length > 0.5 * on.length) return null;
+    const up = G.floor - low - ty;
+    if (Math.abs(up) <= 0.15) {
+      if (++G.seen >= 3) this.guessed = null; // it's right
+      return null;
+    }
+    // A table top or a landing looks like a floor too. But there's more to see below it, or the map has it where it
+    // is, or the floor was in view before.
+    if (Math.abs(up) > HIGHER || below > 3 || (up < 0 && G.seen)) return null;
+    const those = (a) => Float32Array.from(on.flatMap((i) => [a[i], a[i + 1], a[i + 2]]));
+    if (fitStats(old, those(P), this.xf, null, those(live.dirs)).level > 0.3) return null;
+    const xf = { yaw, t: [tx, ty + up, tz] }, photo = this._photo(t);
+    if (photo) {
+      yield* filterSteps(photo);
+      const now = photoScore(photo, this.xf, 2), then = photoScore(photo, xf, 2);
+      if (now >= 0.5 && !(then >= now - 0.05)) return null;
+    }
+    // Nothing passes for a floor lower than the floor is.
+    return { xf, sure: up > 0 ? CLEAR : SURE };
+  }
+
+  /**
+   * With no floor in view, what else lies level there may tell: shelves, a table, the ceiling. At which height does all
+   * of it fit, that included? null: at none better than now. (Walls alone fit best at the height where most of them was
+   * mapped.)
+   */
+  * _otherHeight(old, frames) {
     const live = poolLive(frames, 0.1, 300), { yaw, t } = this.xf;
-    const worth = (x) => {
+    const worth = (x, level = 0) => {
       const f = fitStats(old, live.pts, x, null, live.dirs);
-      return f.close + f.inlierFrac * f.overlap - f.freeFrac;
+      return f.level < level ? 0 : f.close + f.inlierFrac * f.overlap - f.freeFrac;
     };
     let best = null, top = worth(this.xf) + GAIN;
     for (let s = 0.2; s <= HIGHER; s += 0.1) {
       for (const up of [s, -s]) {
-        const x = { yaw, t: [t[0], t[1] + up, t[2]] }, v = worth(x);
+        yield;
+        const x = { yaw, t: [t[0], t[1] + up, t[2]] }, v = worth(x, 0.1);
         if (v > top) [best, top] = [x, v];
       }
     }
@@ -688,10 +795,10 @@ export class Relocalizer {
   }
 
   /** Views from several spots together place the phone a lot better than one, on the map from before the doubt (`old`). */
-  _settle(old, at, t) {
+  * _settle(old, at, t) {
     const L = this.loose, many = Math.sqrt(L.frames.length / 4);
     if (L.frames.length < 6) return null;
-    const r = checkAlignment(old, L.frames, this.xf, null, this.xf, this.rough), fits = r.enough && fitsWell(r);
+    const r = yield* checkSteps(old, L.frames.slice(), this.xf, null, this.xf, this.rough), fits = r.enough && fitsWell(r);
     const known = fits && r.slack <= LOOSE * many, sure = sureOf(r.info, this.xf, r.xf) * many;
     const off = fits && (r.delta.dist > 0.08 || r.delta.yaw > 2) && sure >= (known ? L.need : SURE + 1);
     const ev = off ? this._take(r.xf, at, t, sure) : null;
@@ -716,9 +823,9 @@ export class Relocalizer {
   }
 
   /** The view doesn't fit the older map. `x`: where a wider look around found it, if it did. */
-  _unfit(x, t, at, sure) {
+  _unfit(x, t, pose, sure) {
     if (this.since) this.misses++;
-    if (x) return this._offset(x, at, t, sure);
+    if (x) return this._offset(x, pose, t, sure);
     this.sign = null;
     // For good, it seems (the place looks different now): what was mapped since counts from here on.
     if (this.misses >= 8) {
@@ -729,14 +836,15 @@ export class Relocalizer {
   }
 
   /**
-   * `x` fits better than the alignment as it is (null: nothing does). Seen twice, it's taken: from a different view,
-   * unless it's very clear (`sure`), since from the same spot the depth is wrong the same way again.
+   * `x` fits better than the alignment as it is (null: nothing does), seen from `pose` (AR frame). Seen twice, it's
+   * taken: from a different view, unless it's very clear (`sure`), since from the same spot the depth is wrong the same
+   * way again. (`apart`: how different, 1 for 30 cm or 15°.)
    */
-  _offset(x, at, t, sure = CLEAR) {
-    const pose = this.recent[this.recent.length - 1].pose, s = this.sign, same = !!x && !!s && near(s.xf, x, at, 0.08, 2);
+  _offset(x, pose, t, sure = CLEAR, apart = 1) {
+    const at = posePosition(pose), s = this.sign, same = !!x && !!s && near(s.xf, x, at, 0.08, 2);
     if (!same) this.sign = x ? { xf: x, pose } : null;
     if (x) this.lastDrift = t - DRIFT_INTERVAL + CONFIRM;
-    if (!same || (sure < CLEAR && v3.dist(posePosition(pose), posePosition(s.pose)) < 0.3 && rotationDelta(pose, s.pose) < 15 * DEG)) return null;
+    if (!same || (sure < CLEAR && v3.dist(posePosition(pose), posePosition(s.pose)) < 0.3 * apart && rotationDelta(pose, s.pose) < 15 * DEG * apart)) return null;
     return this._take(x, at, t, sure);
   }
 
@@ -754,8 +862,9 @@ export class Relocalizer {
   }
 
   /** The one of these alignments that earlier photos say is right, against the current one, or null. */
-  _byPhoto(xs, t) {
+  * _byPhoto(xs, t) {
     const photo = this._photo(t);
+    if (photo) yield* filterSteps(photo);
     const now = photo ? photoScore(photo, this.xf, 2) : null;
     if (now == null) return null;
     let best = null;
@@ -772,19 +881,20 @@ export class Relocalizer {
    * Depth can't tell the place along a plain wall or a hallway: earlier photos of it can, if there are any.
    * Null when they say that where the phone is now was right after all.
    */
-  _alongWall(x, dir, t) {
+  * _alongWall(x, dir, t) {
     const photo = this._photo(t);
+    if (photo) yield* filterSteps(photo);
     const now = photo ? photoScore(photo, this.xf, 2) : null;
     if (now == null) return x;
-    const sl = dir ? slideSearch(photo, x, dir, [-1, 1]) : null;
+    const sl = dir ? yield* slideSteps(photo, x, dir, [-1, 1]) : null;
     if (sl && sl.score >= 0.6 && sl.score - sl.second >= 0.15) x = sl.xf;
     const then = photoScore(photo, x, 2);
     return now >= 0.7 && (then == null || now - then >= 0.25) ? null : x;
   }
 
   /** The view fits neither here nor close by: a wider look around, on the older map. */
-  _searchDrift(old, at, t) {
-    const r = solveAlignment(old, this.recent.slice(), {
+  * _searchDrift(old, at, t) {
+    const r = yield* solveSteps(old, this.recent.slice(), {
       floorY: this._scanFloor(), priors: [{ xf: this.xf, radius: 2, yawRange: 30 }], guesses: this.before, global: false, photo: this._photo(t), rough: this.rough,
     });
     // Without the floor in view only the height is open, and that stays as it is.
@@ -811,19 +921,20 @@ export class Relocalizer {
     return { type: 'searching', reason };
   }
 
-  _tickSearch(t) {
+  * _tickSearch(t) {
     const st = this.state;
     if (!st.t0) st.t0 = t;
-    const frames = st.frames.length >= 5 ? st.frames : st.all;
+    const frames = (st.frames.length >= 5 ? st.frames : st.all).slice(), at = this._liveCentre(st);
     if (frames.length < 5 || t - st.lastSolve < SEARCH_INTERVAL) return null;
     st.lastSolve = t;
     const vm = this.map;
     if (!st.plan || st.planVer !== vm.version) {
-      st.plan = new FloorPlan(vm, this._scanFloor());
+      st.plan = yield* floorPlanSteps(vm, this._scanFloor());
       st.planVer = vm.version;
+      yield;
     }
     const guesses = st.priors.filter((q) => q.yawRange <= 60).slice(0, 3).map((q) => q.xf), photo = this._photo();
-    const r = solveAlignment(vm, frames, { plan: st.plan, floorY: this._scanFloor(), priors: st.priors, looks: this._looks(photo), guesses, global: st.global, photo, rough: this.rough });
+    const r = yield* solveSteps(vm, frames, { plan: st.plan, floorY: this._scanFloor(), priors: st.priors, looks: this._looks(photo), guesses, global: st.global, photo, rough: this.rough });
     st.status = r.status;
     st.confidence = r.confidence;
     st.metrics = r.metrics;
@@ -839,7 +950,7 @@ export class Relocalizer {
     }
     // Lock when two solves in a row agree.
     if (st.lastOk) {
-      const d = xfDelta(st.lastOk, r.xf, this._liveCentre(st));
+      const d = xfDelta(st.lastOk, r.xf, at);
       if (d.dist < 0.08 && d.yaw < 2) return this._lock(r.xf, t, r.metrics);
     }
     st.lastOk = r.xf;
@@ -868,7 +979,7 @@ export class Relocalizer {
     this.sign = null;
     this.since = this.map.keepFrom = 0;
     this.loose = null;
-    this.guessed = false;
+    this.guessed = null;
     this.misses = 0;
     // The drift check looks at the result soon: it can still be some centimetres off.
     this.lastDrift = (this.s.lastT || 0) - DRIFT_INTERVAL + CONFIRM;
@@ -879,6 +990,7 @@ export class Relocalizer {
     if (!this.state || !raw) return;
     this.state.priors = [{ xf: xfFromPoses(photoPose, raw), radius: 1.2, yawRange: 30 }, ...this.state.priors.slice(0, 2)];
     this.state.lastSolve = 0;
+    this.work = null;
   }
 
   /**
@@ -902,6 +1014,7 @@ export class Relocalizer {
     st.preview = x;
     st.lastSolve = 0;
     st.lastOk = null;
+    this.work = null;
     this.xf = x;
   }
 
@@ -962,15 +1075,15 @@ export class Relocalizer {
     this.sign = null;
     this.since = this.map.keepFrom = 0;
     this.loose = null;
-    this.guessed = false;
+    this.guessed = null;
   }
 
   /** Shown on the earlier map at a guess (one not picked by hand): is the view looking right through that map? */
-  _misplaced(t) {
+  * _misplaced(t) {
     const bg = this.bg;
     if (!this.view || bg.byHand || this.s.paused || this.recent.length < 4 || t - bg.lastCheck < BG_INTERVAL) return false;
     bg.lastCheck = t;
-    const x = xfCompose(this.view, this.xf), r = checkAlignment(bg.voxels, this.recent.slice(-4), x, null, x, this.rough);
+    const x = xfCompose(this.view, this.xf), r = yield* checkSteps(bg.voxels, this.recent.slice(-4), x, null, x, this.rough);
     if (r.visN0 >= 100 && r.through0 > 0.35 && !(r.enough && fitsWell(r))) bg.off++;
     else if (r.enough) bg.off = 0;
     return bg.off >= 3;
@@ -996,26 +1109,27 @@ export class Relocalizer {
   hint(x, radius = 2, yawRange = 40) {
     if (!this.bg) return;
     Object.assign(this.bg, { prior: { xf: x, radius, yawRange }, lastOk: null, lastSolve: 0 });
+    this.work = null;
   }
 
   unwatch() {
     this.bg = null;
   }
 
-  _tickBg(t) {
+  * _tickBg(t) {
     const bg = this.bg;
-    if (this._misplaced(t)) return { type: 'misplaced' };
+    if (yield* this._misplaced(t)) return { type: 'misplaced' };
     if (bg.frames.length < BG_MIN || t - bg.lastSolve < BG_INTERVAL || this.s.paused) return null;
     bg.lastSolve = t;
-    if (!bg.plan) bg.plan = new FloorPlan(bg.voxels, bg.floorY);
-    const keys = this._keys(bg.space);
+    if (!bg.plan) bg.plan = yield* floorPlanSteps(bg.voxels, bg.floorY);
+    const keys = this._keys(bg.space), frames = bg.frames.slice(-12), at = posePosition(frames[frames.length - 1].pose);
     const photo = keys.length >= 3 && bg.imgs.length ? { keys, imgs: bg.imgs.slice() } : null;
     // Every other time only around the best guess, if there is one: another place that looks alike doesn't count then.
     const guesses = [bg.lastOk, bg.prior && bg.prior.yawRange <= 60 ? bg.prior.xf : null, bg.was ? xfCompose(bg.was, xfInverse(this.xf)) : null].filter(Boolean);
     const local = !!bg.prior && bg.tries % 2 === 0;
     const priors = local ? [bg.prior] : [];
     if (bg.lastOk) priors.push({ xf: bg.lastOk, radius: 0.6, yawRange: 10 });
-    const r = solveAlignment(bg.voxels, bg.frames.slice(-12), { plan: bg.plan, floorY: bg.floorY, global: !local, priors, looks: this._looks(photo), guesses, photo, rough: this.rough });
+    const r = yield* solveSteps(bg.voxels, frames, { plan: bg.plan, floorY: bg.floorY, global: !local, priors, looks: this._looks(photo), guesses, photo, rough: this.rough });
     bg.tries++;
     bg.status = r.status;
     bg.confidence = r.confidence;
@@ -1026,7 +1140,6 @@ export class Relocalizer {
     // Found when two solves in a row, a few seconds apart, agree, and the photos do too: a hallway repeats itself.
     const match = Math.max(singledOut(r.metrics), (bg.lastOk && bg.okPhoto) || 0);
     if (bg.lastOk && (match >= LOOKS_ALIKE || keys.length < 3)) {
-      const at = posePosition(bg.frames[bg.frames.length - 1].pose);
       const d = xfDelta(bg.lastOk, r.xf, at);
       const slack = Math.min(r.slack, VAGUE);
       if (d.dist < 0.08 * slack && d.yaw < 2 * slack) {

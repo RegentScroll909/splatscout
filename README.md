@@ -703,7 +703,8 @@ Tested on this PC:
   turns at plain walls, slipping tracking first), losing tracking (jumps, losses with ARCore back at its
   last position, only a ceiling, a floor or a plain hallway in view, a phone held still, slides, depth as rough as a
   phone's, everything in view far away, the back of a cupboard next to its front, two sides of a room that look the
-  same, a height that was only a guess, and a whole capture session through a loss at the ceiling), scans in parts
+  same, a height that was only a guess, the search for the place taking no more than its share of a frame, and a whole
+  capture session through a loss at the ceiling), scans in parts
   (a view that fits nowhere starts a new part by itself and the earlier map is found in the background; a slow
   sweep gathers views; a recorded scan with a simulated loss exports two parts, and SplatStation's pairs, part fit,
   look-alike rejection and outline move put them back together), plain-wall warnings and angled views of long walls, scoring, COLMAP/transforms export, ZIP validity,
@@ -868,13 +869,24 @@ Tested on this PC:
     shifted by about 40 cm and 8°, or back at its last position). The view afterwards is photos taken later in that
     scan; the depth comes from the solved scan's points, so it has more gaps than a phone's. Of these 753 losses the
     version before carried on by itself after 115, 12 of them in a wrong place (up to 2.6 m off). Now it's 524, none in
-    a wrong place: a median 2.5 cm off, 20 cm at most. The rest start a new part.
+    a wrong place: a median 2.5 cm off, 20 cm at most. The rest start a new part. With 906 losses at other moments, 664
+    carried on, 3 of them 30–48 cm and 7–8° off.
   - 704 single losses in the simulation, the phone held almost still afterwards at a random spot: when the app carried
     on, it was never more than 17 cm off. Of 384 with the phone pointing at the floor or ceiling, it carried on once, at
     the right place. Of 576 harder ones, up to 3 m on and turned right round, it found the place in 406: a median 2 cm
     off, 36 cm at most.
   - Slides within a second (22–31 cm): 88 of 96 were put right, to within 18 cm; 8 were still 22–75 cm off after 16
     seconds. A slow one (20 cm over 12 seconds) mostly stays: 15 of 32 were still 17–28 cm off.
+  - A slow phone (the simulation slowed down 3 and 6 times, plus 8 ms of other work per frame; 12 losses each): a look for
+    the place used to stop the picture for up to 0.9 and 1.9 seconds, 41 % and 77 % of the time until photos carried on.
+    That work is now cut into pieces of a millisecond or so and gets 20 ms of a frame, 36 where frames come late anyway:
+    while the app looks, the picture never stops for more than 0.09 seconds. The first photo comes after 5.5 and 8.3
+    seconds, not 3 and 7.
+  - A height that was only a guess (the place was found with no floor in view), in the room, in the hallway and next to a
+    table that wasn't scanned: of 576 wrong ones, the version before put 162 right and now it's 527, a median 1.6 seconds
+    after the floor comes into view. Of 576 right ones it moved one, by 1.1 m; now none. In the ten real scans, with the
+    height put 50 cm wrong on purpose, 38 of 42 were put right where the floor came into view (30 before), and 70 of 174
+    where it didn't (71 before).
   - 24 scans without any trouble: nothing was "corrected". With depth three times that rough, 1 of 12 was, by 19 cm.
   - In the Practice room, in a real browser: lost at the ceiling, it asks to tilt down, shows the last photos and carries
     on within 2 cm; lined up by *Show me on the map* after a new part, the two parts come out within 7 cm.
@@ -947,10 +959,9 @@ Not yet tested, because it needs real hardware: a live ARCore session on your Pi
   something you scanned in view: the last photos should come up, and photos carry on within a few seconds. Then do the
   same facing the ceiling (it should ask you to tilt down) and a plain wall (after 12 seconds a new part starts by
   itself; take the overlap photos, and check that SplatStation's log says both parts were joined). Walk one long
-  hallway without covering anything as well: nothing should jump. See whether the picture stutters while the app looks
-  for its place: one look takes about 0.1 s on a PC, 0.3 at most, every 0.8 s, and longer on a phone. The export's
-  `alignLog` says what the app did and `capture.device.depthRough` how rough the phone's depth is; the simulated one
-  was 0.004–0.008.
+  hallway without covering anything as well: nothing should jump. The picture should stay smooth while the app
+  looks for its place, which gets at most 20 ms of each frame; see how long that takes. The export's `alignLog` says
+  what the app did and `capture.device.depthRough` how rough the phone's depth is; the simulated one was 0.004–0.008.
   Also how often "Plain wall: get the corner or the floor in view" shows in a plain hallway: its thresholds come from
   saved photos, not from live tracking losses, so they may need moving.
 - **Scans only (2.7)** was tried against the stand-in database, not yet with a real member's scan: send one from a

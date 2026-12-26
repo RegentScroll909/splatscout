@@ -190,6 +190,17 @@ function filtered(img, level) {
   return img.b[level];
 }
 
+/** Gets live images ready for scoring, one scale of one of them at a time: that's the slow part of a first score. */
+export function* filterSteps({ imgs }) {
+  for (const img of imgs) {
+    for (const level of [FINE, COARSE]) {
+      if (img.b[level]) continue;
+      yield;
+      filtered(img, level);
+    }
+  }
+}
+
 /**
  * How well a key agrees with a live image if the live camera is at `pose` (scan coordinates):
  * normalised correlation over the key points that land in the image.

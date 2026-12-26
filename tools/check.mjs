@@ -20,7 +20,7 @@ import { FloorGrid } from '../app/js/core/floorgrid.js';
 import { getTemplate } from '../app/js/core/plans.js';
 import { depthToPoints, unprojectIntr } from '../app/js/core/depth.js';
 import { depthGrid, setScene, raycast, surfaceNormal, walkable } from '../app/js/sources/demoScene.js';
-import { xf, xfInverse, xfPoints, xfPose, xfDelta, solveAlignment, checkAlignment, slideSearch, XF_ID } from '../app/js/core/align.js';
+import { xf, xfInverse, xfPoints, xfPose, xfDelta, solveAlignment, checkAlignment, slideSearch, finish, XF_ID } from '../app/js/core/align.js';
 import { makeKey, liveImage } from '../app/js/core/photomatch.js';
 import { spaceOf, mainSpace } from '../app/js/core/spaces.js';
 import { rebuildCoverage } from '../app/js/core/score.js';
@@ -1413,7 +1413,11 @@ test('merging phones: pairs within and across captures; each scan area lands in 
 // ---- A scan in parts: tracking was lost, scanning carried on as a new part, SplatStation joins the parts.
 // (These draw on the seeded Math.random; the seed is put back afterwards, so the checks below see the same noise.)
 const seedBeforeParts = seed;
-const { Relocalizer } = await import('../app/js/capture/relocalizer.js');
+const { Relocalizer, SLICE } = await import('../app/js/capture/relocalizer.js');
+// How much of a frame a look for the place may take depends on the phone. Here each is done in one go, however fast this
+// computer is.
+const slice = { ...SLICE }, inOneGo = () => Object.assign(SLICE, { waiting: Infinity, late: Infinity, scanning: Infinity });
+inOneGo();
 const { exportFiles } = await import('../app/js/data/exporter.js');
 const { framesIn, boundsIn, partsOf } = await import('../app/js/core/spaces.js');
 const { wallAngleFactor } = await import('../app/js/core/guide.js');
@@ -1629,7 +1633,7 @@ test('scan in parts: a new part shown on the earlier map at a wrong guess is tak
       const t = k * 0.25, P = walls(t), g = depthGrid(P, INTR_AR, 24, 18, 0.25, 6);
       s.lastT = t;
       R.addDepth({ xyz: xfPoints(R.shown, g.xyz), d: g.d, nx: g.nx, ny: g.ny }, P, INTR_AR, t);
-      const ev = R._tickBg(t);
+      const ev = finish(R._tickBg(t));
       if (ev) seen.push(ev.type);
     }
     assert.equal(seen.length > 0, !right, `${right ? 'right' : 'wrong'} guess: ${seen.join(', ') || 'stays'}`);
@@ -1926,8 +1930,8 @@ test('tracking: a place found only roughly, with everything far off, is measured
   // From one end of the room, looking across it. The view after the loss puts the phone 22 cm off.
   const truth = (t) => heldAt([3.1 + 0.4 * Math.sin(0.35 * t), 2.6 + 0.2 * Math.cos(0.3 * t)], -60 + 28 * Math.sin(0.6 * t), -8, t);
   const P = Relocalizer.prototype, was = [P._tryGuesses, P._searchNear];
-  P._tryGuesses = () => null;
-  P._searchNear = function (t) { return t > 6 ? this._found(xfCompose(off, S), t, 3.2, {}) : null; };
+  P._tryGuesses = function* () { return null; };
+  P._searchNear = function* (t) { return t > 6 ? this._found(xfCompose(off, S), t, 3.2, {}) : null; };
   let r;
   try {
     r = tracked({ vm, seconds: 34, rough: 0.01, truth, ar: (t) => (t < 2 ? XF_ID : t < 5 ? null : S) });
@@ -2193,6 +2197,70 @@ test('plain wall: warned before tracking slips, turning fast at it too, and long
   assert.equal(wallMap(0.1, 0.9)._longWall([3.05, 1.3, 0.5]), null, 'a short piece is not one');
   const at = (deg) => wallAngleFactor([-Math.cos(deg * DEG), 0, Math.sin(deg * DEG)], long);
   assert.ok(at(0) < 0.5 && at(10) < 0.5 && at(45) === 1 && at(60) === 1, `head-on ${at(0)}, at 45° ${at(45)}`);
+});
+
+test('tracking: looking for the place takes a share of each frame, however slow the phone is, and still finds it', () => {
+  // Lost for 3 s, back 60 cm on and turned by 50°.
+  const { vm, keys } = roomScan(), stub = { photoKeys: keys.map((x) => ({ ...x, space: 100, t: -20 })) };
+  const truth = (t) => heldAt([1.5 - 0.6 * ramp(t, 2, 5), 1.7 + 0.1 * Math.sin(Math.max(0, t - 5))], 30 + 50 * ramp(t, 2, 5) + 12 * Math.sin(0.8 * Math.max(0, t - 5)), -10, t);
+  const S = xfFromPoses(truth(5), truth(2)), P = Relocalizer.prototype, due = P._due, now = performance.now.bind(performance), long = [];
+  // By a clock that counts the pieces of that work, 0.4 ms each, and `other` ms for the rest of every frame.
+  const run = (other) => {
+    let clock = 0;
+    const took = [];
+    P._due = function* (t) {
+      for (const it = due.call(this, t); ;) {
+        const t0 = now(), r = it.next(), ms = now() - t0;
+        clock += 0.4;
+        if (ms > 60) long.push(Math.round(ms));
+        if (r.done) return r.value;
+        yield;
+      }
+    };
+    performance.now = () => clock;
+    Object.assign(SLICE, slice);
+    try {
+      const r = tracked({ vm: vm.clone(), seconds: 18, stub, image: pictured, truth, ar: (t) => (t < 2 ? XF_ID : t < 5 ? null : S), until: (ev, R) => { took.push(1000 * R.busy); clock += other; return !!ev; } });
+      return { ...r, frames: took.filter((ms) => ms > 5).length, most: Math.max(...took) };
+    } finally {
+      P._due = due;
+      delete performance.now;
+      inOneGo();
+    }
+  };
+  const r = run(10), late = run(40);
+  assert.ok(r.frames > 40 && r.most < slice.waiting + 1, `at most ${r.most.toFixed(0)} ms of a frame, over ${r.frames} frames`);
+  assert.ok(late.most > slice.waiting + 1 && late.most < slice.late + 1, `where frames come late anyway, up to ${late.most.toFixed(0)} ms`);
+  for (const x of [r, late]) assert.ok(x.said === 'corrected' && x.end.dist < 0.1 && x.end.yaw < 1.5, `${x.said || 'nothing'}, ${x.left}, ${(x.end.t - 5).toFixed(1)} s after it`);
+  // Nothing can stop a piece that's under way. (Some may take long because of what else this computer does.)
+  assert.ok(long.length <= 3, `pieces that took long: ${long.join(', ')} ms`);
+});
+
+test('tracking: where the height is a guess, the floor settles it, and nothing else that looks like one', () => {
+  // As after a loss with no floor in view: `up` m too high from then on. The scan's outline tells where its floor is.
+  const poly = [[-9, -9], [9, -9], [9, 9], [-9, 9]], guess = (vm, up, truth, more = {}) => {
+    const R = new Relocalizer({ voxels: vm.clone(), bounds: { poly, floorY: 0 }, recording: true, paused: false, photoKeys: [], space: 100, viewSpace: 100, lastT: 0, partPhotos: () => 30, capture: { device: { depthRough: 0 } } });
+    R.mapUpdated(-20);
+    R.xf = xf(0, [0, up, 0]);
+    R.guessed = R._heightGuess(Array.from(truth(0).slice(12, 15)));
+    return tracked({ vm, R, truth, ar: () => XF_ID, ...more });
+  };
+  const hall = hallScan().vm;
+  // In a hallway the walls fit at any height. From 4 s on, the phone points down.
+  const down = (t) => heldAt([-0.3, 2 - 0.05 * t], 60 + 14 * Math.sin(0.6 * t), 4 - 40 * ramp(t, 4, 5.5), t);
+  for (const up of [0.5, -0.7]) {
+    const r = guess(hall, up, down, { seconds: 12 }), at = r.off.find((o) => o.dist < 0.12);
+    assert.ok(at && at.t > 4 && r.end.dist < 0.12, `${up} m too high: ${r.left}, put right ${at ? at.t.toFixed(1) : 'never'} s on`);
+  }
+  // A right one stays, looking slightly up all the time.
+  const level = (t) => heldAt([0.2, 1 + 0.06 * Math.min(t, 6)], 70 + 16 * Math.sin(0.5 * t), 10, t), r = guess(hall, 0, level, { seconds: 20 });
+  assert.ok(r.off.every((o) => o.dist < 0.12), `${r.said}, at most ${(100 * Math.max(...r.off.map((o) => o.dist))).toFixed(0)} cm off`);
+  // So does one next to a table the scan doesn't have yet, which hides the floor.
+  setScene('room');
+  const bare = practiceMap();
+  for (const [k, v] of bare.vox) if (Math.abs(v.sx / v.n) < 1.4 && Math.abs(v.sz / v.n) < 0.8 && v.sy / v.n > 0.1 && v.sy / v.n < 1.2) bare.vox.delete(k);
+  const table = (t) => heldAt([0.2 + 0.1 * Math.sin(0.4 * t), 1.25], 6 * Math.sin(0.7 * t), -38, t), s = guess(bare, 0, table, { seconds: 14 });
+  assert.ok(s.off.every((o) => o.dist < 0.12), `${s.said}, at most ${(100 * Math.max(...s.off.map((o) => o.dist))).toFixed(0)} cm off`);
 });
 seed = seedBeforeParts;
 

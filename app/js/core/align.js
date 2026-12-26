@@ -13,7 +13,7 @@
 
 import { DEG, clamp, mat4Mul, posePosition, v3 } from './math.js';
 import { VoxelMap } from './coverage.js';
-import { photoAgreement, FINE, COARSE } from './photomatch.js';
+import { photoAgreement, filterSteps, FINE, COARSE } from './photomatch.js';
 
 // ------------------------------------------------------------------ heading + shift transforms
 // xf = {yaw (rad), t: [x, y, z]}: p' = Ry(yaw) p + t, where Ry turns +z towards +x.
@@ -168,6 +168,18 @@ export function eigSym(A, n) {
   return { values: idx.map((i) => a[i * n + i]), vectors: idx.map((i) => Array.from({ length: n }, (_, k) => v[k * n + i])) };
 }
 
+// ------------------------------------------------------------------ a little at a time
+// Finding a place can take a phone a second, and the camera picture stands still while anything runs. So whatever takes
+// long is a generator (the functions called ...Steps): it stops every millisecond or so, and whoever runs it can let the
+// picture go on in between. The function of the same name without the Steps does all of it at once.
+
+/** Runs one of those to its end. */
+export function finish(steps) {
+  let r = steps.next();
+  while (!r.done) r = steps.next();
+  return r.value;
+}
+
 // ------------------------------------------------------------------ map lookups
 
 /**
@@ -222,6 +234,9 @@ function otherSide(v, nrm, gx, gy, gz) {
   return a * b < 0 && Math.abs(a) > 0.2 && Math.abs(b) > 0.2;
 }
 
+/** How far p is from the stretch lo to lo + s, squared. */
+const gapTo = (p, lo, s) => (p < lo ? (lo - p) ** 2 : p > lo + s ? (p - lo - s) ** 2 : 0);
+
 /** Nearest surface voxel to p within maxDist: {v, p (centroid), d2} or null. */
 function nearest(vm, x, y, z, maxDist, accept) {
   const s = vm.size;
@@ -229,8 +244,14 @@ function nearest(vm, x, y, z, maxDist, accept) {
   const R = s >= 0.15 ? 1 : Math.min(2, Math.ceil(maxDist / s));
   let best = null, bd = maxDist * maxDist;
   for (let dx = -R; dx <= R; dx++) {
+    // (Cells too far off to hold anything nearer are most of them, and looking one up is what takes long.)
+    const ax = gapTo(x, (ix + dx) * s, s);
+    if (ax >= bd) continue;
     for (let dy = -R; dy <= R; dy++) {
+      const ay = ax + gapTo(y, (iy + dy) * s, s);
+      if (ay >= bd) continue;
       for (let dz = -R; dz <= R; dz++) {
+        if (ay + gapTo(z, (iz + dz) * s, s) >= bd) continue;
         const v = vm.vox.get(vm.key(ix + dx, iy + dy, iz + dz));
         if (!v || !VoxelMap.isSolid(v) || (accept && !accept(v))) continue;
         const inv = 1 / v.n;
@@ -265,7 +286,9 @@ function nearest(vm, x, y, z, maxDist, accept) {
  *   hallway) near this guess; directions the surfaces do pin down are hardly affected
  * @returns {{xf, n, matched, inliers, overlap, rms, cond, weak, weakDir}}
  */
-export function icp(vm, pts, x0, o = {}) {
+export const icp = (vm, pts, x0, o) => finish(icpSteps(vm, pts, x0, o));
+
+export function* icpSteps(vm, pts, x0, o = {}) {
   const iters = o.iters || 10, maxDist = o.maxDist || 0.35, minDist = o.minDist || 0.08;
   const n = pts.length / 3, weight = o.weight || null, dirs = o.dirs || null;
   let cur = xf(x0.yaw, x0.t);
@@ -278,6 +301,7 @@ export function icp(vm, pts, x0, o = {}) {
     pc = xfApply(o.prior, m);
   }
   for (let it = 0; it < iters; it++) {
+    yield;
     const md = iters > 1 ? maxDist + ((minDist - maxDist) * it) / (iters - 1) : minDist;
     const q = xfPoints(cur, pts);
     let cx = 0, cy = 0, cz = 0;
@@ -353,6 +377,7 @@ export function icp(vm, pts, x0, o = {}) {
     cur = { yaw: wrap(cur.yaw + step), t: [rc[0] + cx + d[1], cur.t[1] + d[2], rc[2] + cz + d[3]] };
     if (Math.abs(step) < 1e-4 && Math.hypot(d[1], d[2], d[3]) < 5e-4 && it > 2) break;
   }
+  yield;
   return { xf: cur, ...fitStats(vm, pts, cur, o.accept, dirs, o.reach), ...conditioning(H), info: H && { H, mass, near, mid: centreOf(pts) } };
 }
 
@@ -367,7 +392,8 @@ function huber(r, c) {
  * surface, which tells the right place from one some 40 cm off where the points only lie in the planes of other things.
  * "upright": the share that fits of what the floor and the ceiling don't account for. Those two fit anywhere in the
  * room, and can be most of the view. "stands": the share that fits of what's next to anything but those two, out of
- * what such depth can reach there (`reach`: per point, see reachOf).
+ * what such depth can reach there (`reach`: per point, see reachOf). "level": the share that lies on a mapped floor,
+ * table top or ceiling.
  */
 export function fitStats(vm, pts, x, accept, dirs = null, reach = null) {
   const q = xfPoints(x, pts), co = Math.cos(x.yaw), si = Math.sin(x.yaw);
@@ -396,7 +422,7 @@ export function fitStats(vm, pts, x, accept, dirs = null, reach = null) {
   return {
     n, matched, inliers, overlap: n ? matched / n : 0, inlierFrac: matched ? inliers / matched : 0,
     rms: matched ? Math.sqrt(se / matched) : 1, freeFrac: n ? inFree / n : 0, close: n ? close / n : 0,
-    upright: n > level ? up / (n - level) : 0, stands: most ? Math.min(1, up / most) : 0,
+    upright: n > level ? up / (n - level) : 0, stands: most ? Math.min(1, up / most) : 0, level: n ? level / n : 0,
   };
 }
 
@@ -525,12 +551,30 @@ export const fitsWell = (k, photo = null) => k.through <= 0.12 &&
 
 // ------------------------------------------------------------------ visibility check
 
+const centres = new WeakMap();
+/** The middle of every surface voxel (flat xyz), kept until the map changes: a look goes through them dozens of times. */
+function surfaceCentres(vm, accept) {
+  const known = !accept && centres.get(vm);
+  if (known && known.version === vm.version) return known.xyz;
+  const xyz = [];
+  for (const v of vm.vox.values()) {
+    if (!VoxelMap.isSolid(v) || (accept && !accept(v))) continue;
+    const inv = 1 / v.n;
+    xyz.push(v.sx * inv, v.sy * inv, v.sz * inv);
+  }
+  const flat = Float64Array.from(xyz);
+  if (!accept) centres.set(vm, { version: vm.version, xyz: flat });
+  return flat;
+}
+
 /**
  * From the aligned live poses, does the live depth see through mapped surfaces? Counts mapped
  * surfaces that the live depth agrees with (match) and ones it sees past (through).
  * @param frames [{pose (live frame), intr, d, nx, ny}]
  */
-export function visibility(vm, frames, x, accept, maxFrames = 10) {
+export const visibility = (vm, frames, x, accept, maxFrames) => finish(visibilitySteps(vm, frames, x, accept, maxFrames));
+
+export function* visibilitySteps(vm, frames, x, accept, maxFrames = 10) {
   let match = 0, through = 0;
   const step = Math.max(1, Math.floor(frames.length / maxFrames));
   const M = xfMatrix(x);
@@ -538,13 +582,12 @@ export function visibility(vm, frames, x, accept, maxFrames = 10) {
   for (let fi = frames.length - 1; fi >= 0; fi -= step) {
     const f = frames[fi];
     if (!f.d) continue;
+    yield;
     const pose = mat4Mul(M, f.pose);
     const { d, nx, ny } = f, intr = f.intr;
-    const cx = pose[12], cy = pose[13], cz = pose[14];
-    for (const v of vm.vox.values()) {
-      if (!VoxelMap.isSolid(v) || (accept && !accept(v))) continue;
-      const inv = 1 / v.n;
-      const wx = v.sx * inv - cx, wy = v.sy * inv - cy, wz = v.sz * inv - cz;
+    const cx = pose[12], cy = pose[13], cz = pose[14], S = surfaceCentres(vm, accept);
+    for (let k = 0; k < S.length; k += 3) {
+      const wx = S[k] - cx, wy = S[k + 1] - cy, wz = S[k + 2] - cz;
       const zc = -(pose[8] * wx + pose[9] * wy + pose[10] * wz);
       if (zc < 0.3 || zc > 6) continue;
       const px = pose[0] * wx + pose[1] * wy + pose[2] * wz;
@@ -645,14 +688,28 @@ export function mapFloor(vm) {
   return floorOf(ys);
 }
 
+/** The same, but only when it lies flat: where no floor was mapped, the lowest row of a wall passes for one. */
+export function flatFloor(vm) {
+  const y = mapFloor(vm), pts = [];
+  if (y == null) return null;
+  for (const v of vm.vox.values()) if (VoxelMap.isSolid(v) && Math.abs(v.sy / v.n - y) < 0.08) pts.push(v.sx / v.n, v.sy / v.n, v.sz / v.n);
+  return fitStats(vm, Float32Array.from(pts), XF_ID).level > 0.5 ? y : null;
+}
+
 // ------------------------------------------------------------------ floor-plan search
 
 /** A blurred floor plan of the mapped surfaces between knee and head height. */
 export class FloorPlan {
-  constructor(vm, floorY, res = 0.1) {
+  constructor(vm, floorY, res) {
+    finish(this.build(vm, floorY, res));
+  }
+
+  * build(vm, floorY, res = 0.1) {
     if (floorY == null) floorY = mapFloor(vm);
     const pts = [];
+    let done = 0;
     for (const v of vm.vox.values()) {
+      if (++done % 5000 === 0) yield;
       if (!VoxelMap.isSolid(v)) continue;
       const y = v.sy / v.n;
       if (floorY != null && (y < floorY + 0.3 || y > floorY + 2.1)) continue;
@@ -676,6 +733,7 @@ export class FloorPlan {
     this.fine = new Float32Array(this.W * this.H);
     const sig = 0.12, R = 3;
     for (const [x, z] of pts) {
+      if (++done % 1000 === 0) yield;
       const gx = (x - this.x0) / res, gz = (z - this.z0) / res;
       const ix = Math.floor(gx), iz = Math.floor(gz);
       for (let dz = -R; dz <= R; dz++) {
@@ -700,6 +758,12 @@ export class FloorPlan {
     const ix = Math.floor((x - this.x0) / this.res), iz = Math.floor((z - this.z0) / this.res);
     return ix < 0 || iz < 0 || ix >= this.W || iz >= this.H ? 0 : this.fine[iz * this.W + ix];
   }
+}
+
+export function* floorPlanSteps(vm, floorY) {
+  const plan = Object.create(FloorPlan.prototype);
+  yield* plan.build(vm, floorY);
+  return plan;
 }
 
 function pool3(src, W, H) {
@@ -733,7 +797,9 @@ function levelSum(field, W, H, ix, iz, off) {
  * @param {boolean} [o.global] also search every heading and place
  * @returns {Array<{yaw, tx, tz, score, prior}>} best first, distinct from each other; prior: the guess it was found near
  */
-export function searchPlan(plan, live2, o = {}) {
+export const searchPlan = (plan, live2, o) => finish(planSteps(plan, live2, o));
+
+export function* planSteps(plan, live2, o = {}) {
   if (!live2.length || !plan.n) return [];
   let mx = 0, mz = 0;
   for (const [x, z] of live2) {
@@ -776,12 +842,20 @@ export function searchPlan(plan, live2, o = {}) {
     }
     if (best) found.push({ yawDeg, cx: plan.x0 + (best.ix + 0.5) * plan.cres, cz: plan.z0 + (best.iz + 0.5) * plan.cres, score: best.sum / rel.length, prior });
   };
-  if (o.global !== false) for (let a = 0; a < 360; a += 3) scan(a, null);
+  if (o.global !== false) {
+    for (let a = 0; a < 360; a += 3) {
+      yield;
+      scan(a, null);
+    }
+  }
   for (const pr of o.priors || []) {
     const c = xfApply(pr.xf, [mx, 0, mz]);
     const yaw0 = pr.xf.yaw / DEG;
     const win = (x, z, r) => Math.abs(x - c[0]) <= pr.radius + r && Math.abs(z - c[2]) <= pr.radius + r;
-    for (let a = -pr.yawRange; a <= pr.yawRange; a += 2) scan(yaw0 + a, win, pr);
+    for (let a = -pr.yawRange; a <= pr.yawRange; a += 2) {
+      yield;
+      scan(yaw0 + a, win, pr);
+    }
   }
   found.sort((a, b) => b.score - a.score);
   // Distinct candidates, refined on the fine plan.
@@ -791,7 +865,12 @@ export function searchPlan(plan, live2, o = {}) {
     if (picks.some((p) => Math.hypot(p.cx - f.cx, p.cz - f.cz) < 0.7 && Math.abs(angDiff(p.yawDeg, f.yawDeg)) < 12)) continue;
     picks.push(f);
   }
-  return picks.map((p) => ({ ...refinePlan(plan, rel, p, mx, mz), prior: p.prior })).sort((a, b) => b.score - a.score);
+  const out = [];
+  for (const p of picks) {
+    yield;
+    out.push({ ...refinePlan(plan, rel, p, mx, mz), prior: p.prior });
+  }
+  return out.sort((a, b) => b.score - a.score);
 }
 
 function refinePlan(plan, rel, p, mx, mz) {
@@ -839,11 +918,14 @@ const angDiff = (a, b) => ((a - b + 540) % 360) - 180;
  * @param {{keys, imgs}} [o.photo] earlier photos' keys and live camera images (photomatch.js)
  * @param {number} [o.rough] how rough the phone's depth is (see blurOf)
  */
-export function solveAlignment(vm, frames, o = {}) {
+export const solveAlignment = (vm, frames, o) => finish(solveSteps(vm, frames, o));
+
+export function* solveSteps(vm, frames, o = {}) {
   const live = poolLive(frames);
   if (live.n < 120) return { ok: false, xf: null, confidence: 0, status: 'more' };
   const blur = blurOf(o.rough, live.far), empty = (fit) => Math.max(0, fit.freeFrac - blur.spill);
-  const plan = o.plan || new FloorPlan(vm, o.floorY);
+  yield;
+  const plan = o.plan || (yield* floorPlanSteps(vm, o.floorY));
   // Horizontal slice of the live points, at the same heights as the plan.
   const lo = live.floorY != null ? live.floorY + 0.3 : live.camY - 1.1;
   const hi = live.floorY != null ? live.floorY + 2.1 : live.camY + 0.7;
@@ -862,8 +944,13 @@ export function solveAlignment(vm, frames, o = {}) {
 
   const guesses = (o.guesses || []).map((g) => ({ yaw: g.yaw, tx: g.t[0], tz: g.t[2], from: g }));
   const photo = o.photo && o.photo.keys && o.photo.keys.length >= 3 && o.photo.imgs && o.photo.imgs.length ? o.photo : null;
-  const looks = (photo && o.looks || []).map((l) => [homeIn(photo, l), l]).map(([x, l]) => ({ yaw: x.yaw, tx: x.t[0], tz: x.t[2], prior: { xf: x }, look: l }));
-  const cands = [...guesses, ...looks, ...searchPlan(plan, thin, { priors: o.priors, global: o.global }).slice(0, 5)];
+  if (photo) yield* filterSteps(photo);
+  const looks = [];
+  for (const l of photo && o.looks || []) {
+    const x = yield* homeSteps(photo, l);
+    looks.push({ yaw: x.yaw, tx: x.t[0], tz: x.t[2], prior: { xf: x }, look: l });
+  }
+  const cands = [...guesses, ...looks, ...(yield* planSteps(plan, thin, { priors: o.priors, global: o.global })).slice(0, 5)];
   if (!cands.length) return { ok: false, xf: null, confidence: 0, status: 'new' };
   const level = o.floorY != null && live.floorY != null; // the floor tells the height
   const yGuess = (fallback) => (level ? o.floorY - live.floorY : fallback);
@@ -881,7 +968,7 @@ export function solveAlignment(vm, frames, o = {}) {
   // also looks up and down a little (the height guess can be some centimetres off, and the fine
   // photo match is sharp).
   const lines = [];
-  const lineSearch = (x, dir, lift) => {
+  const lineSearch = function* (x, dir, lift) {
     const c = xfApply(x, mid);
     for (const L of lines) {
       const d = [c[0] - L.c[0], c[2] - L.c[2]];
@@ -889,7 +976,7 @@ export function solveAlignment(vm, frames, o = {}) {
       if (Math.abs(angDiff(x.yaw / DEG, L.yaw / DEG)) < 4 && Math.abs(c[1] - L.c[1]) < 0.15 &&
         Math.hypot(d[0] - along * L.dir[0], d[1] - along * L.dir[1]) < 0.3) return L.r;
     }
-    const r = slideSearch(photo, x, dir, o.near ? stretch(xfApply(x, phone), dir, o.near) : null, { lift: lift ? 0.3 : 0 });
+    const r = yield* slideSteps(photo, x, dir, o.near ? stretch(xfApply(x, phone), dir, o.near) : null, { lift: lift ? 0.3 : 0 });
     lines.push({ c, dir, yaw: x.yaw, r });
     return r;
   };
@@ -898,13 +985,13 @@ export function solveAlignment(vm, frames, o = {}) {
   // walls in many places, and only the photos tell them apart.
   const sub = thinPoints(live.pts, 600), weight = weightsOf(o.rough, live.far), subWeight = weight && thinPoints(weight, 600, 1), subDirs = thinPoints(live.dirs, 600);
   const tried = [];
-  const consider = (fit, high, yP, slid, from = null) => {
+  const consider = function* (fit, high, yP, slid, from = null) {
     if (o.near && v3.dist(xfApply(fit.xf, phone), o.near.p) > o.near.r) return null;
     const at = tried.findIndex((t) => xfDelta(t.fit.xf, fit.xf, mid).dist < 0.1 && xfDelta(t.fit.xf, fit.xf, mid).yaw < 1.5);
     // The same place again: only what the photos add counts (exactly where along the wall, and how high).
     if (at >= 0 && (!slid || tried[at].slid)) return null;
     const ph = photo ? photoScore(photo, fit.xf, 2) : null;
-    const c = { fit, vis: visibility(vm, frames, fit.xf, o.accept, 6), open: camerasInOpen(vm, frames, fit.xf), high, yP, photo: ph, slid, from };
+    const c = { fit, vis: yield* visibilitySteps(vm, frames, fit.xf, o.accept, 6), open: camerasInOpen(vm, frames, fit.xf), high, yP, photo: ph, slid, from };
     if (at < 0) tried.push(c);
     else if ((ph ?? -1) >= (tried[at].photo ?? -1) - 0.02) tried[at] = c;
     return c;
@@ -913,23 +1000,23 @@ export function solveAlignment(vm, frames, o = {}) {
     const prior = c.from ? { xf: c.from } : c.prior || (o.priors || []).find((p) => Math.abs(angDiff(p.xf.yaw / DEG, c.yaw / DEG)) < 30);
     const ty = yGuess(prior ? prior.xf.t[1] : o.priors && o.priors[0] ? o.priors[0].xf.t[1] : camGuess);
     const at = xf(c.yaw, [c.tx, ty, c.tz]), high = xfApply(c.look || at, phone)[1];
-    const fit = icp(vm, sub, at, { iters: 8, accept: o.accept, yPrior: yPrior(ty), ySoft: ty, prior: c.from || c.look ? at : null, weight: subWeight, dirs: subDirs });
-    const first = consider(fit, high, yPrior(ty), null, c.from);
+    const fit = yield* icpSteps(vm, sub, at, { iters: 8, accept: o.accept, yPrior: yPrior(ty), ySoft: ty, prior: c.from || c.look ? at : null, weight: subWeight, dirs: subDirs });
+    const first = yield* consider(fit, high, yPrior(ty), null, c.from);
     if (!photo) continue;
     // No floor in view: the photos tell whether the phone is held much higher or lower than guessed (kneeling, arm up).
-    const tall = first && yPrior(ty) == null && !(first.photo >= SHOWN) ? slideSearch(photo, fit.xf, [0, 1, 0], [-0.9, 0.9]) : null;
+    const tall = first && yPrior(ty) == null && !(first.photo >= SHOWN) ? yield* slideSteps(photo, fit.xf, [0, 1, 0], [-0.9, 0.9]) : null;
     if (tall && tall.score >= 0.6 && Math.abs(tall.s) > 0.15) {
-      consider(icp(vm, sub, tall.xf, { iters: 8, accept: o.accept, ySoft: tall.xf.t[1], prior: tall.xf, weight: subWeight, dirs: subDirs }), high, null, null);
+      yield* consider(yield* icpSteps(vm, sub, tall.xf, { iters: 8, accept: o.accept, ySoft: tall.xf.t[1], prior: tall.xf, weight: subWeight, dirs: subDirs }), high, null, null);
     }
     const dir = fit.weakDir || fit.slideDir;
     const open = fit.weakHeight && yPrior(ty) == null;
-    const slid = dir ? lineSearch(fit.xf, dir, open) : null;
+    const slid = dir ? yield* lineSearch(fit.xf, dir, open) : null;
     if (!slid || slid.score < 0.3) continue;
     // A height from the photos when they match well there.
     const yP = yPrior(ty) != null ? yPrior(ty) : open && slid.score >= 0.45 && Math.abs(slid.dy) < 0.28 ? slid.xf.t[1] : null;
     // The full ICP again from there: the candidate may have fitted the walls a little off sideways.
-    const f2 = icp(vm, sub, slid.xf, { iters: 8, maxDist: 0.35, minDist: 0.06, accept: o.accept, yPrior: yP, ySoft: yP == null ? slid.xf.t[1] : null, prior: slid.xf, weight: subWeight, dirs: subDirs });
-    consider(f2, high, yP, slid);
+    const f2 = yield* icpSteps(vm, sub, slid.xf, { iters: 8, maxDist: 0.35, minDist: 0.06, accept: o.accept, yPrior: yP, ySoft: yP == null ? slid.xf.t[1] : null, prior: slid.xf, weight: subWeight, dirs: subDirs });
+    yield* consider(f2, high, yP, slid);
   }
   if (!tried.length) return { ok: false, xf: null, confidence: 0, status: 'new' };
   const maxMatch = Math.max(1, ...tried.map((t) => t.vis.match));
@@ -945,7 +1032,7 @@ export function solveAlignment(vm, frames, o = {}) {
   const top = tried[0];
   // Polish the winner with every point.
   const reach = reachOf(o.rough, live.far);
-  let best = icp(vm, live.pts, top.fit.xf, {
+  let best = yield* icpSteps(vm, live.pts, top.fit.xf, {
     iters: 6, maxDist: 0.2, minDist: 0.06, accept: o.accept, yPrior: top.yP, ySoft: top.yP == null ? top.fit.xf.t[1] : null,
     prior: top.slid || top.from ? top.fit.xf : null, weight, dirs: live.dirs, reach,
   });
@@ -955,20 +1042,20 @@ export function solveAlignment(vm, frames, o = {}) {
   // What the surfaces leave open must have been settled by the photos: one clear peak along the
   // hallway line, right where the winner sits, which also gives the height.
   const topDir = top.fit.weakDir || top.fit.slideDir;
-  const along = photo && topDir ? lineSearch(top.fit.xf, topDir, best.weakHeight && top.yP == null) : null;
+  const along = photo && topDir ? yield* lineSearch(top.fit.xf, topDir, best.weakHeight && top.yP == null) : null;
   const placed = clear(along) && xfDelta(top.fit.xf, along.xf, mid).dist < 0.3;
   // The photos have the last word on the exact spot: rough depth lets the fit slide along a wall by a hand or two.
-  const shot = photo ? settleByPhoto(photo, placed ? [best.xf, along.xf] : [best.xf], best.xf, best.info) : null;
+  const shot = photo ? yield* settleSteps(photo, placed ? [best.xf, along.xf] : [best.xf], best.xf, best.info) : null;
   if (shot && shot.xf !== best.xf) best = { ...best, xf: shot.xf, ...fitStats(vm, live.pts, shot.xf, o.accept, live.dirs, reach) };
   const ph = shot ? shot.score : null, shown = ph >= SHOWN;
-  const vis = visibility(vm, frames, best.xf, o.accept);
+  const vis = yield* visibilitySteps(vm, frames, best.xf, o.accept);
   // A match that shows the very place settles the rest too, where it's better than anywhere else that way: upright
   // edges look the same a step up, and a rail looks the same all along the wall.
-  const alone = (min, d, far) => ph >= min && ph - matchBeside(photo, best.xf, d, far) >= 0.1;
-  const openSlide = best.weakDir && (!placed || best.flat) && !((!along || along.score - along.second >= 0.1) && alone(SURELY, [best.weakDir[0], 0, best.weakDir[1]], 2));
+  const alone = function* (min, d, far) { return ph >= min && ph - (yield* besideSteps(photo, best.xf, d, far)) >= 0.1; };
+  const openSlide = best.weakDir && (!placed || best.flat) && !((!along || along.score - along.second >= 0.1) && (yield* alone(SURELY, [best.weakDir[0], 0, best.weakDir[1]], 2)));
   // Much higher or lower than expected, with no floor to tell: that's rare, and takes more than a good match.
   const leap = !level && Math.abs(xfApply(best.xf, phone)[1] - top.high) > 0.2;
-  const openHeight = (best.weakHeight && !level && !alone(SHOWN, [0, 1, 0], 0.9)) || (leap && !(ph >= SURELY));
+  const openHeight = (best.weakHeight && !level && !(yield* alone(SHOWN, [0, 1, 0], 0.9))) || (leap && !(ph >= SURELY));
   // (The place along the wall comes first: showing the floor wouldn't settle that.)
   const weak = !best.weak && !leap ? null : openSlide ? 'slide' : openHeight ? 'height' : best.weak && !best.weakDir && !best.weakHeight && !(ph >= SURELY) ? 'slide' : null;
   // Photos of this spot exist but don't look like the live view (the shape fits somewhere it
@@ -1010,8 +1097,10 @@ export function solveAlignment(vm, frames, o = {}) {
   const good = conf >= 0.55 && fits >= (shown ? 0.35 : 0.6) && !lying && vis.ratio <= 0.12 && free <= most && best.matched >= 250 && !weak && !rival && !unlike && !unsure && !walled && vis.match >= 60;
   // Elsewhere the photos haven't had the last word yet: where the depth fits as well, that can show the place's double.
   const share = (t) => t.fit.inlierFrac * t.fit.overlap;
-  const double = good && ph != null && elsewhere.filter((t) => share(t) >= 0.8 * share(top) && !(t.open < 0.5)).slice(0, 2)
-    .some((t) => settleByPhoto(photo, [t.fit.xf], t.fit.xf, t.fit.info).score >= ph - 0.1);
+  let double = false;
+  for (const t of good && ph != null ? elsewhere.filter((e) => share(e) >= 0.8 * share(top) && !(e.open < 0.5)).slice(0, 2) : []) {
+    double = double || (yield* settleSteps(photo, [t.fit.xf], t.fit.xf, t.fit.info)).score >= ph - 0.1;
+  }
   const ok = good && !double;
   if (double) status = 'ambiguous';
   return { ok, xf: best.xf, confidence: conf, status: ok ? 'locked' : status, metrics, slack: slackOf(best, posePosition(frames[frames.length - 1].pose)) };
@@ -1064,7 +1153,9 @@ export function photoScore(photo, x, stride = 2, level = FINE) {
  * speaks for `fit` instead (`info`: what that fit found out) is weighed against it.
  * @returns {{xf, score}} score: the photo agreement there, null without overlapping photos
  */
-export function settleByPhoto(photo, starts, fit, info) {
+export const settleByPhoto = (photo, starts, fit, info) => finish(settleSteps(photo, starts, fit, info));
+
+export function* settleSteps(photo, starts, fit, info) {
   const raw = photo.imgs[photo.imgs.length - 1].raw, at = [raw[12], raw[13], raw[14]];
   const worth = (x) => {
     const v = photoScore(photo, x, 2);
@@ -1072,10 +1163,11 @@ export function settleByPhoto(photo, starts, fit, info) {
   };
   let best = starts[0], top = -1;
   for (const x of starts) {
+    yield;
     const v = worth(x);
     if (v > top) (best = x), (top = v);
   }
-  if (top > 0) best = climb(best, raw, info ? Math.max(1, v3.dist(at, info.mid)) : 2, [0.06, 0.03, 0.015, 0.0075], worth);
+  if (top > 0) best = yield* climbSteps(best, raw, info ? Math.max(1, v3.dist(at, info.mid)) : 2, [0.06, 0.03, 0.015, 0.0075], worth);
   return { xf: best, score: photoScore(photo, best, 1) };
 }
 
@@ -1084,7 +1176,7 @@ export function settleByPhoto(photo, starts, fit, info) {
  * @param raw the phone's pose; far: how far away the things it sees are (m)
  * @param {number[]} sizes of the steps (m), one after the other
  */
-function climb(x0, raw, far, sizes, worth) {
+function* climbSteps(x0, raw, far, sizes, worth) {
   const at = [raw[12], raw[13], raw[14]];
   let best = x0, top = worth(x0);
   const h = poseHeading(xfPose(x0, raw)), fx = Math.sin(h), fz = Math.cos(h);
@@ -1097,6 +1189,7 @@ function climb(x0, raw, far, sizes, worth) {
     for (const [a, b, up, t] of [[1, 0, 0, 1], [1, 0, 0, 0], [0, 0, 0, 1], [0, 1, 0, 0], [0, 0, 0.5, 0]]) {
       for (const d of [s, -s]) {
         for (let n = 0; n < 8; n++) {
+          yield;
           const x = step(best, a * d, b * d, up * d, (t * d) / far), v = worth(x);
           if (!(v > top + 0.001)) break;
           best = x;
@@ -1115,18 +1208,21 @@ function stretch(c, dir, near) {
 }
 
 /** How well the photos match at best 20 cm to `far` metres away from x along a direction [x, y, z], either way. */
-function matchBeside(photo, x, d, far) {
+function* besideSteps(photo, x, d, far) {
   let most = -1;
   for (let s = 0.2; s <= far + 1e-9; s += 0.05) {
-    for (const e of [s, -s]) most = Math.max(most, photoScore(photo, { yaw: x.yaw, t: [x.t[0] + d[0] * e, x.t[1] + d[1] * e, x.t[2] + d[2] * e] }, 2) ?? -1);
+    for (const e of [s, -s]) {
+      yield;
+      most = Math.max(most, photoScore(photo, { yaw: x.yaw, t: [x.t[0] + d[0] * e, x.t[1] + d[1] * e, x.t[2] + d[2] * e] }, 2) ?? -1);
+    }
   }
   return most;
 }
 
 /** From where an earlier photo looks like the live image (up to a metre and 15 degrees off) to where the photos agree. */
-function homeIn(photo, x) {
+function* homeSteps(photo, x) {
   const raw = photo.imgs[photo.imgs.length - 1].raw, score = (stride, level) => (a) => photoScore(photo, a, stride, level) ?? -1;
-  return climb(climb(x, raw, 2.5, [0.3, 0.15], score(4, COARSE)), raw, 2.5, [0.1, 0.05], score(3, FINE));
+  return yield* climbSteps(yield* climbSteps(x, raw, 2.5, [0.3, 0.15], score(4, COARSE)), raw, 2.5, [0.1, 0.05], score(3, FINE));
 }
 
 /**
@@ -1142,7 +1238,9 @@ function homeIn(photo, x) {
  * @param {number} [o.lift] also search the height up to this far (no floor in view)
  * @returns {{xf, s, dy, score, second}|null} second: the best other place, -1 if none
  */
-export function slideSearch(photo, x, dir, range = null, { apart = 0.8, lift = 0 } = {}) {
+export const slideSearch = (photo, x, dir, range, o) => finish(slideSteps(photo, x, dir, range, o));
+
+export function* slideSteps(photo, x, dir, range = null, { apart = 0.8, lift = 0 } = {}) {
   const d3 = dir.length === 3 ? dir : [dir[0], 0, dir[1]];
   dir = [d3[0], d3[2]];
   const shifted = (s, dy = 0) => ({ yaw: x.yaw, t: [x.t[0] + d3[0] * s, x.t[1] + d3[1] * s + dy, x.t[2] + d3[2] * s] });
@@ -1168,7 +1266,10 @@ export function slideSearch(photo, x, dir, range = null, { apart = 0.8, lift = 0
     for (let s = lo; s <= hi + 1e-9; s += 0.04) starts.push(s);
   } else {
     const c = [];
-    for (let s = lo; s <= hi + 1e-9; s += 0.08) c.push([s, photoScore(photo, shifted(s), 3, COARSE)]);
+    for (let s = lo; s <= hi + 1e-9; s += 0.08) {
+      yield;
+      c.push([s, photoScore(photo, shifted(s), 3, COARSE)]);
+    }
     const peaks = c.filter((p, i) => p[1] != null && !(c[i - 1] && c[i - 1][1] > p[1]) && !(c[i + 1] && c[i + 1][1] > p[1]));
     peaks.sort((a, b) => b[1] - a[1]);
     for (const p of peaks) {
@@ -1184,6 +1285,7 @@ export function slideSearch(photo, x, dir, range = null, { apart = 0.8, lift = 0
     const span = hi - lo <= 1.2 ? 0 : 0.12;
     for (let s = s0 - span; s <= s0 + span + 1e-9; s += 0.03) {
       for (let dy = -lift; dy <= lift + 1e-9; dy += 0.05) {
+        yield;
         const v = photoScore(photo, shifted(s, dy), 2);
         if (v != null && (!b || v > b.v)) b = { s, dy, v };
       }
@@ -1193,10 +1295,11 @@ export function slideSearch(photo, x, dir, range = null, { apart = 0.8, lift = 0
   if (!found.length) return null;
   found.sort((a, b) => b.v - a.v);
   // Polish the winner, and the best place elsewhere the same way: else its double would seem to match less well.
-  const polish = (p) => {
+  const polish = function* (p) {
     let b = { ...p, v: photoScore(photo, shifted(p.s, p.dy), 1) ?? p.v };
     for (let s = p.s - 0.02; s <= p.s + 0.02 + 1e-9; s += 0.01) {
       for (let dy = lift ? p.dy - 0.03 : 0; dy <= (lift ? p.dy + 0.03 : 0) + 1e-9; dy += 0.015) {
+        yield;
         const v = photoScore(photo, shifted(s, dy), 1);
         if (v != null && v > b.v) b = { s, dy, v };
       }
@@ -1204,7 +1307,7 @@ export function slideSearch(photo, x, dir, range = null, { apart = 0.8, lift = 0
     return b;
   };
   const other = found.find((f) => Math.abs(f.s - found[0].s) > apart);
-  let best = polish(found[0]), next = other ? polish(other) : null;
+  let best = yield* polish(found[0]), next = other ? yield* polish(other) : null;
   if (next && next.v > best.v) [best, next] = [next, best];
   return { xf: shifted(best.s, best.dy), s: best.s, dy: best.dy, score: best.v, second: next ? next.v : -1 };
 }
@@ -1217,24 +1320,26 @@ export function slideSearch(photo, x, dir, range = null, { apart = 0.8, lift = 0
  * @returns {{xf, delta: {dist, yaw}, matched, inlierFrac, inlierFrac0, close, close0, free, through, through0, weak, weakDir, weakHeight, flat, info, slack, rough0, enough}}
  *   (…0: as `cur` is, the rest: as fitted; rough0: how rough the depth is if `cur` is right)
  */
-export function checkAlignment(vm, frames, cur, accept, prior = null, rough = 0) {
+export const checkAlignment = (vm, frames, cur, accept, prior, rough) => finish(checkSteps(vm, frames, cur, accept, prior, rough));
+
+export function* checkSteps(vm, frames, cur, accept, prior = null, rough = 0) {
   const live = poolLive(frames, 0.1, 800);
-  const before = visibility(vm, frames, cur, accept, 4);
+  const before = yield* visibilitySteps(vm, frames, cur, accept, 4);
   const visN0 = before.match + before.through;
   if (live.n < 60) return { enough: false, through0: before.ratio, visMatch0: before.match, visN0 };
   const weight = weightsOf(rough, live.far), dirs = live.dirs;
-  let fit = icp(vm, live.pts, cur, { iters: 8, maxDist: 0.3, minDist: 0.08, accept, prior, weight, dirs });
+  let fit = yield* icpSteps(vm, live.pts, cur, { iters: 8, maxDist: 0.3, minDist: 0.08, accept, prior, weight, dirs });
   // Still turning when the matching window closed in: once more from there, so a jump in heading
   // isn't left half-corrected.
   const d1 = xfDelta(fit.xf, cur, centreOf(live.pts));
-  if (d1.yaw > 1 || d1.dist > 0.12) fit = icp(vm, live.pts, fit.xf, { iters: 8, maxDist: 0.2, minDist: 0.06, accept, prior, weight, dirs });
+  if (d1.yaw > 1 || d1.dist > 0.12) fit = yield* icpSteps(vm, live.pts, fit.xf, { iters: 8, maxDist: 0.2, minDist: 0.06, accept, prior, weight, dirs });
   // Where the view leaves something open, the fit wanders by a hand or two: there the phone stays where it was,
   // unless that fits less well (a door frame in a long wall tells a little).
   if (prior && (fit.weakDir || fit.weakHeight)) {
     const x = keepOpen(fit.xf, prior, frames[frames.length - 1].pose, fit), as = fitStats(vm, live.pts, x, accept, dirs);
     if (as.inlierFrac + as.close >= fit.inlierFrac + fit.close - 0.05) fit = { ...fit, xf: x, ...as };
   }
-  const after = visibility(vm, frames, fit.xf, accept, 4), as = fitStats(vm, live.pts, cur, accept, dirs);
+  const after = yield* visibilitySteps(vm, frames, fit.xf, accept, 4), as = fitStats(vm, live.pts, cur, accept, dirs);
   const blur = blurOf(rough, live.far), share = (v, most) => Math.min(1, v / most);
   return {
     xf: fit.xf,
