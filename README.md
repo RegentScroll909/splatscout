@@ -32,7 +32,9 @@ building interiors well enough to make **clean Gaussian splats**. While you scan
   you can tap Skip to leave out spots you can't capture well, like windows and mirrors. SplatStation crops the
   finished splat to the same outline. A rough rectangle is enough: the path keeps clear of the walls the
   phone finds, so corners can sit inside a wall (around a hallway's door recesses, say) and spots behind a
-  wall drop out.
+  wall drop out. The outline stays on the floor (Dec 2026): the floor is found in the depth map, not taken from AR's
+  first flat surface, which can be a bench, and when AR's heights shift after the marking, the outline follows. The
+  laps' heights are measured from it.
 - **Paints coverage onto the real surfaces in AR**: red = captured from 1 angle, amber = 2, green = 3+.
   Dots sit on the actual surfaces and hide behind furniture and walls; depth noise floating in mid-air is
   filtered out and carved away.
@@ -961,6 +963,24 @@ Tested on this PC:
     slowing down.
 
   The practice room and camera mode have no full-size pixels at hand and work as before. Not yet tried: the Pixel.
+- **The floor (December 2026)**. An outline that ended up above the floor made the overhead lap ask for the phone at
+  arm's length: heights are measured from the outline, which was put on AR's first flat surface when the corners were
+  marked, and stayed there. In 14 real scans it was within 9 cm of the floor. But in one of them AR's heights
+  shifted by 45 cm during the first minute and a half, and in another by 10 cm.
+  - Found in the depth the phone measured itself: within 7 cm of the finished splat's floor in all 14, and of the first
+    1 to 2.5 m² seen, 95 % are within 15 cm.
+  - The same depth filled in along the way each scan was walked, with the outline put 45 or 75 cm too high: back on the
+    floor in all 14, half of them within 12 to 20 seconds. Where it was right, it stayed in 13; in the other it moved
+    twice and ended 7 cm off.
+  - The app's own capture session in models of those 14 places, with a simulated person marking the corners and walking the
+    way the scan went. AR taking a bench or a table for the floor: marked within 8 cm (45 and 74 cm off before). Heights
+    sinking by 45 cm after the marking: on the floor in all 14, half of them within 35 seconds; the version before was up
+    to 47 cm off at the end, and more than 15 cm in 7 of them. Shifts by 25 cm take longer: after 4 minutes of walking, 26
+    of 28 outlines were within 10 cm of the floor, the other two still 17 cm below it. With steady heights, 84 walks of 3
+    minutes ended within 12 cm.
+  - In the Practice room, in a real browser, with the outline put 45 cm up on purpose: on the floor after 8 seconds.
+
+  Not yet tried: the Pixel (see below).
 - **Pose export checked with COLMAP 4.2**: the exported model loads directly. Triangulating with the app's poses
   held fixed gives 0.65 px mean reprojection error. COLMAP's own SfM agrees with the exported camera positions
   to a median of 1.5 mm.
@@ -975,8 +995,9 @@ Not yet tested, because it needs real hardware: a live ARCore session on your Pi
 - Smeared photos (Dec 2026): every AR photo now records its smear and what it was judged by (`smear`, `viewSpeed`, `edgeX`,
   `edgeY` and `edgeDrop` under `metrics` in the export), so the next scan can show whether the numbers hold. If "Photos are smearing"
   comes up while the photos look sharp, the limits in `app/js/core/motion.js` (`SMEAR`) are what to change.
-- Marking corners relies on ARCore finding the floor: point the phone at the floor and move it slowly until the
-  cursor appears.
+- Marking corners waits until the floor is in the depth map (8 seconds at most, then AR's own floor plane will do): point
+  the phone at the floor and move it slowly until the cursor appears. The export's `alignLog` has how many cm AR's own
+  plane was above the outline (`outline`) and each time the outline was moved to the floor later (`floor`).
 - Photo matching (2.2) was tuned on rendered scenes. Real hallways have exposure changes, motion blur and
   identical doors. If re-aligning in a real hallway still struggles, the capture's `alignLog` in the export
   records each lock with its photo score, which says whether the threshold needs moving.

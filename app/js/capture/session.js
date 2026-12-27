@@ -18,7 +18,7 @@ import { makeKey, liveImage, grayFromBlob } from '../core/photomatch.js';
 import { boundsGeometry, chevronTrail, standMarker, ghostPhone, cursorGeometry } from './guideDraw.js';
 import { crc32 } from '../core/zip.js';
 import {
-  DEG, v3, angularVelocity, dirToAzEl, fovFromIntrinsics, posePosition, poseForward, rotationDelta, clamp, transformDir, percentile,
+  DEG, v3, angularVelocity, dirToAzEl, fovFromIntrinsics, posePosition, poseForward, rotationDelta, clamp, transformDir, percentile, median,
 } from '../core/math.js';
 import * as store from '../data/store.js';
 import { uid } from '../data/store.js';
@@ -28,6 +28,7 @@ const LIVE_IMAGE_INTERVAL = 0.3; // s between camera images compared with earlie
 const DEPTH_SEEN_INTERVAL = 0.25; // s
 const GUIDE_INTERVAL = 0.5; // s
 const AREA_DONE = 0.85; // weighted surface coverage that counts as a complete scan area
+const FLOOR_OFF = 0.12; // m between the outline and the floor in the depth map: more, and the outline moves there
 const OVERLAP_PHOTOS = 8; // a new part starts with this many photos of what was already covered
 
 export class CaptureSession {
@@ -95,9 +96,13 @@ export class CaptureSession {
     this.reloc = this.sixdof ? new Relocalizer(this) : null;
     this.guide = this.sixdof ? new Guide({ template, bounds: this.bounds, voxels: this.voxels }) : null;
     this.guidePending = true;
-    this.boundsDraft = null; // {corners: [[x, z], ...]} while the user marks the scan area
+    this.boundsDraft = null; // {corners: [[x, z], ...], since} while the user marks the scan area
     this.boundsCursor = null;
     this.floorHits = [];
+    this.eyeY = []; // how high the phone was held in the passes at eye level, once a second
+    this.eyeT = -9;
+    this.looked = { t: -9, ver: -1, n: 0, g: null }; // the floor in the depth map, looked up now and then
+    this.floorOff = { n: 0, look: 0, times: 0 }; // looks in a row that found it somewhere else than the outline
     this.events = []; // {type, ...} for the UI: pass complete, next pass, area complete
     this.passCompleteAt = 0;
     this.areaDone = false;
@@ -405,6 +410,9 @@ export class CaptureSession {
   _newFrame() {
     this.frameGen++;
     this.floorHits = [];
+    this.eyeY = [];
+    this.looked = { t: -9, ver: -1, n: 0, g: null };
+    this.floorOff = { n: 0, look: 0, times: 0 };
     this.floorY = null;
     this.startY = null;
     this.prevPose = null;
@@ -525,7 +533,7 @@ export class CaptureSession {
 
   /** Start marking the scan area. Photos pause until it's done or skipped. */
   beginBounds() {
-    this.boundsDraft = { corners: [] };
+    this.boundsDraft = { corners: [], since: null };
     this.pause();
   }
 
@@ -542,9 +550,18 @@ export class CaptureSession {
     return [o[0] + d[0] * t, fy, o[2] + d[2] * t];
   }
 
-  /** True once there's evidence where the floor is (AR floor hits, mapped floor, or a scan area). */
+  /**
+   * True once it's known where the floor is. While the corners are marked that's when it's in the depth map: AR's
+   * first plane can be a bench. After 8 s without, any evidence will do (AR floor hits, the lowest thing mapped).
+   */
   floorKnown() {
-    return !!(this.bounds && this.bounds.poly) || this.floorHits.length >= 3 || this.voxels.floorY() != null;
+    const d = this.boundsDraft;
+    if (d ? this._ground() : this.bounds && this.bounds.poly) return true;
+    if (d && this.source.info.depth) {
+      if (this.lastPose) d.since ??= this.lastT; // marking starts before AR does
+      if (this.lastT - (d.since ?? this.lastT) < 8) return false;
+    }
+    return this.floorHits.length >= 3 || this.voxels.floorY() != null;
   }
 
   /** The floor point under the centre dot (AR hit test when it lands on the floor). */
@@ -586,6 +603,9 @@ export class CaptureSession {
     if (!c || c.length < 3) return false;
     const skips = this.bounds ? this.bounds.skips : [];
     this.setBounds(new Bounds({ poly: c, floorY: this.floorHeight(), margin: this.template.boundsMargin || 0.35, skips, segment: this.segment, space: this.viewSpace }));
+    this.floorOff = { n: 0, look: 0, times: 0 };
+    // For the capture record: how far above the outline AR's own floor plane is.
+    if (this.reloc) this.reloc.log.push({ t: this.lastT, kind: 'outline', ar: this.floorHits.length >= 3 ? Math.round(100 * (percentile(this.floorHits, 0.2) - this.bounds.floorY)) : null });
     this.boundsDraft = null;
     this.boundsCursor = null;
     this.unpause();
@@ -607,6 +627,28 @@ export class CaptureSession {
     this._boundsDirty = true;
     this.areaDone = false;
     this._resetPassGuide();
+  }
+
+  /**
+   * The outline is marked right at the start, while AR is still finding its feet: heights can shift by 45 cm in the
+   * first minute (Dec 2026), which leaves the outline above the floor. The laps' heights are measured from it, so an
+   * overhead lap then asks for the phone at arm's length. The depth map goes on seeing the floor: when that has been
+   * clearly somewhere else for a few looks, the outline goes there.
+   */
+  _settleFloor() {
+    const b = this.bounds, O = this.floorOff;
+    if (!b || !b.poly || this.boundsDraft || this.own || (this.reloc && this.reloc.holding)) return;
+    const g = this._ground();
+    if (O.look === this.looked.n) return; // nothing new
+    O.look = this.looked.n;
+    const off = g ? Math.abs(g.y - b.floorY) : 0;
+    O.n = off > FLOOR_OFF && g.area >= clamp(0.25 * b.area, 0.8, 3) && g.near(b.floorY) < 0.5 * g.area ? O.n + 1 : 0;
+    if (O.n < 3 || O.times >= 4) return;
+    O.n = 0;
+    O.times++;
+    this.setBounds(new Bounds({ poly: b.poly, floorY: g.y, top: b.top, margin: b.margin, skips: b.skips, segment: b.segment, space: b.space }));
+    if (this.reloc) this.reloc.log.push({ t: this.lastT, kind: 'floor', cm: Math.round(100 * (g.y - b.floorY)) });
+    this._emit('floorMoved', { by: g.y - b.floorY });
   }
 
   /** Stop counting the surface around p (windows, mirrors, places you can't reach). */
@@ -718,10 +760,30 @@ export class CaptureSession {
     this._emit('closeupDone', { photos: r.photos.length, done: r.done, views: r.views, cancelled });
   }
 
-  /** Best floor height estimate: the scan area's, else AR floor hits, else the coverage map. */
+  /** The floor in the depth map (VoxelMap.ground), looked up again every second or two while the map grows. */
+  _ground() {
+    const L = this.looked, vm = this.voxels;
+    if (this.lastT - L.t < (this.boundsDraft ? 0.5 : 2) || L.ver === vm.version || !this.eyeY.length) return L.g;
+    const b = this.bounds && this.bounds.poly && !this.boundsDraft ? this.bounds : null;
+    this.looked = { t: this.lastT, ver: vm.version, n: L.n + 1, g: vm.ground(median(this.eyeY), b ? (x, z) => b.inPlan(x, z, 0.6) : null) };
+    return this.looked.g;
+  }
+
+  /**
+   * The floor's height as measured, or null. The depth map sees the whole room, so it knows the floor from a bench; on
+   * 14 real scans it was at most 7 cm off. AR's own planes only count until enough of the floor has been seen.
+   */
+  _measureFloor() {
+    const g = this._ground();
+    return g ? g.y : this.floorHits.length >= 3 ? percentile(this.floorHits, 0.2) : null;
+  }
+
+  /** Best floor height estimate: the scan area's, else what's measured, else the lowest thing mapped so far. */
   floorHeight() {
-    if (this.bounds && this.bounds.poly) return this.bounds.floorY;
-    if (this.floorHits.length >= 3) return percentile(this.floorHits, 0.2);
+    // Marked again, the floor is measured again too: the old outline may not be on it.
+    if (this.bounds && this.bounds.poly && !this.boundsDraft) return this.bounds.floorY;
+    const y = this._measureFloor();
+    if (y != null) return y;
     const fy = this.voxels.floorY();
     if (fy != null) return fy;
     if (this.startY != null) return this.startY - 1.35;
@@ -807,6 +869,13 @@ export class CaptureSession {
       if (this.floorHits.length > 60) this.floorHits.shift();
     }
 
+    // How high the phone is held when no pass asks for another height: what tells a floor from a bench.
+    if (tracked6 && !holding && t - this.eyeT > 1 && (this.boundsDraft || !/high|low/.test(this.pass.height || ''))) {
+      this.eyeT = t;
+      this.eyeY.push(pos[1]);
+      if (this.eyeY.length > 60) this.eyeY.shift();
+    }
+
     // Depth: median distance, and the coverage map (surfaces seen, empty space carved).
     if (fi.depth && tracked6) {
       if (t - this.lastMed > 0.25) {
@@ -817,7 +886,8 @@ export class CaptureSession {
       // nothing goes into the map until it's lined up).
       if (t - this.lastDepthSeen > (holding ? 0.2 : DEPTH_SEEN_INTERVAL) && this.recording) {
         this.lastDepthSeen = t;
-        const g = holding ? fi.depth.grid(32, 24) : fi.depth.grid(24, 18);
+        // More rows while marking: the floor has to be found first, and it's seen at a flat angle.
+        const g = holding ? fi.depth.grid(32, 24) : fi.depth.grid(24, this.boundsDraft ? 36 : 18);
         if (!holding && g.xyz.length) {
           this.voxels.integrate(g.xyz, pos);
           if (this.own) this.own.integrate(xfPoints(this.recXf, g.xyz), xfApply(this.recXf, pos));
@@ -1492,7 +1562,8 @@ export class CaptureSession {
       return;
     }
     if (this.sixdof && tracked6) {
-      const fy = this.voxels.floorY();
+      this._settleFloor();
+      const fy = this._measureFloor() ?? this.voxels.floorY();
       if (fy !== null) this.floorY = fy;
     }
     this.target = null;

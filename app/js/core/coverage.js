@@ -4,7 +4,7 @@
 //  * VoxelMap: AR mode with depth. Which real surfaces have been seen, and from how many
 //    different angles they were captured — the core "what has been scanned" signal for splats.
 
-import { DEG, azElToDir, dirToAzEl, projectDir, v3, angleBetween } from './math.js';
+import { DEG, azElToDir, dirToAzEl, projectDir, v3, angleBetween, clamp } from './math.js';
 
 export const BANDS = [
   { id: 'floor', min: -90, max: -55, n: 6, label: 'Floor' },
@@ -475,6 +475,71 @@ export class VoxelMap {
     if (ys.length < 60) return null;
     ys.sort((a, b) => a - b);
     return ys[Math.floor(ys.length * 0.04)];
+  }
+
+  /**
+   * How high the floor is, from the surfaces mapped so far: the lowest broad, level layer. The lowest, because benches
+   * and desks are level too; broad, because what's seen down a stairwell or mirrored in a shiny floor is in bits.
+   * @param {number} eye how high the phone is when it's held at eye level (y): a floor is 0.9 to 2.3 m below that
+   * @param {((x: number, z: number) => boolean)|null} [within] the part of the floor plan to look at
+   * @returns {{y: number, area: number, near: (y: number) => number}|null} area: how much of it was seen (m²);
+   *   near(y): how much level ground was seen at another height
+   */
+  ground(eye, within = null) {
+    const S = this.size, y0 = eye - 2.5, vs = [];
+    let x0 = Infinity, x1 = -Infinity, z0 = Infinity, z1 = -Infinity;
+    for (const v of this.vox.values()) {
+      const y = v.sy / v.n;
+      if (y < y0 || y > eye - 0.5 || !VoxelMap.isSolid(v)) continue;
+      vs.push(v);
+      x0 = Math.min(x0, v.ix); x1 = Math.max(x1, v.ix);
+      z0 = Math.min(z0, v.iz); z1 = Math.max(z1, v.iz);
+    }
+    if (!vs.length) return null;
+    // The lowest surface in every column of the map, but not one that was last seen 10 s before something above it: AR's
+    // heights shift, and the old floor stays in the map below the new one. Depth is a few cm rough, so a floor is often
+    // in two cells, one above the other: both count, by how well each was seen (the lower one alone reads 20 cm low).
+    const W = z1 - z0 + 3, col = (v) => (v.ix - x0 + 1) * W + v.iz - z0 + 1;
+    const low = new Array((x1 - x0 + 3) * W).fill(null), up = low.slice(), at = new Float32Array(low.length).fill(NaN);
+    const seen = new Float64Array(low.length);
+    for (const v of vs) seen[col(v)] = Math.max(seen[col(v)], v.f || 0);
+    for (const v of vs) {
+      const k = col(v);
+      if ((v.f || 0) >= seen[k] - 40 && (!low[k] || v.iy < low[k].iy)) low[k] = v;
+    }
+    for (const v of vs) if (v.iy === low[col(v)].iy + 1) up[col(v)] = v;
+    low.forEach((v, k) => {
+      if (!v || (within && !within(v.sx / v.n, v.sz / v.n))) return;
+      const u = up[k], y = v.sy / v.n;
+      at[k] = u && u.sy / u.n - y < 0.2 ? (v.sy + u.sy) / (v.n + u.n) : y;
+    });
+    // Level ground: at least half of the columns around it are as high. How much of it there is, by height.
+    const BIN = 0.02, N = 100, tol = 0.04 + 0.2 * S, around8 = [-W - 1, -W, -W + 1, -1, 1, W - 1, W, W + 1];
+    const count = new Uint32Array(N), sum = new Float64Array(N);
+    at.forEach((y, k) => {
+      if (!(y < Infinity) || around8.filter((d) => Math.abs(at[k + d] - y) < tol).length < 4) return;
+      const b = clamp(Math.floor((y - y0) / BIN), 0, N - 1);
+      count[b]++;
+      sum[b] += y;
+    });
+    const total = (b, a = count) => { // within 8 cm of a height
+      let n = 0;
+      for (let i = Math.max(0, b - 4); i <= Math.min(N - 1, b + 4); i++) n += a[i];
+      return n;
+    };
+    const near = (y) => S * S * total(Math.floor((y - y0) / BIN));
+    // People hold the phone 1.2 to 1.9 m up.
+    const worth = (b) => {
+      const h = 2.5 - (b + 0.5) * BIN;
+      return S * S * total(b) * clamp(Math.min((h - 0.9) / 0.3, (2.3 - h) / 0.4), 0, 1);
+    };
+    let best = 0, b = 0;
+    for (let i = 0; i < N; i++) best = Math.max(best, worth(i));
+    if (best < 0.6) return null; // m²: too little to tell
+    while (worth(b) < 0.35 * best) b++;
+    for (let i = 0; i < 8 && b + 1 < N && worth(b + 1) >= worth(b); i++) b++;
+    const y = total(b, sum) / total(b);
+    return { y, area: near(y), near };
   }
 
   /**

@@ -2104,6 +2104,92 @@ await (async () => {
   console.log('  ok whole session: a loss at the ceiling, a new part by itself, and its map back once it is lined up');
 })();
 
+test('floor: the lowest broad, level layer of the depth map, not a bench, a mirror image or where AR had it before', () => {
+  // Depth as the phone has it: 6 cm rough, so the floor is in two cells, one above the other.
+  const vm = new VoxelMap(0.2), eye = 1.55;
+  let s = 5;
+  const rnd = () => (s = (s * 16807) % 2147483647) / 2147483647, rough = () => 0.06 * (rnd() + rnd() + rnd() - 1.5) * 1.2;
+  const look = (secs, tops, from = [0, eye, 0]) => {
+    for (let k = 0; k < 4 * secs; k++) {
+      const pts = [];
+      for (const [y, x0, x1, z0, z1, n = 150] of tops) for (let i = 0; i < n; i++) pts.push(x0 + rnd() * (x1 - x0), y + rough(), z0 + rnd() * (z1 - z0));
+      vm.integrate(new Float32Array(pts), from, false);
+    }
+    return vm.ground(eye);
+  };
+  assert.equal(look(2, [[0, 0.8, 1.3, 0.8, 1.3]]), null, 'a quarter of a square metre says nothing');
+  // A floor of 4 x 3 m, a bench and a desk on it, and bits mirrored in it, 60 to 90 cm down.
+  const bits = Array.from({ length: 12 }, () => { const x = 0.5 + 3 * rnd(), z = 0.5 + 2 * rnd(); return [-0.6 - 0.3 * rnd(), x, x + 0.15, z, z + 0.15, 4]; });
+  const things = [[0.45, 1, 2.6, 0.5, 1], [0.74, 2.4, 3.8, 2, 2.8], ...bits], g = look(8, [[0, 0, 4, 0, 3, 400], ...things]);
+  assert.ok(Math.abs(g.y) < 0.03, `the floor is at ${(100 * g.y).toFixed(0)} cm`);
+  assert.ok(g.area > 6 && g.near(0.45) < 0.3 * g.area, `${g.area.toFixed(1)} m² of it, ${g.near(0.45).toFixed(1)} m² of bench`);
+  assert.ok(Math.abs(vm.ground(eye, (x) => x < 2).y) < 0.03 && vm.ground(eye, (x) => x < 2).area < 0.6 * g.area, 'or only part of the plan');
+  assert.ok(Math.abs(vm.asOf(vm.frameId, [2, 0, 1.5]).ground(eye).y - g.y) < 0.02, 'a copy of the map as it was has no times in it, and works too');
+  // AR's heights shift: the same floor is seen 30 cm higher from then on, and later 45 cm lower. The old one is still in the map.
+  const up = look(14, [[0.3, 0, 4, 0, 3, 400]]);
+  assert.ok(Math.abs(up.y - 0.3) < 0.04, `30 cm up: ${(100 * up.y).toFixed(0)} cm`);
+  const down = look(14, [[-0.15, 0, 4, 0, 3, 400]]);
+  assert.ok(Math.abs(down.y + 0.15) < 0.04, `45 cm down: ${(100 * down.y).toFixed(0)} cm`);
+});
+await (async () => {
+  // The whole session: AR's only plane is a bench, 45 cm up, while the corners are marked right at the start. During the
+  // first lap AR's heights sink by 35 cm (an outline marked in Dec 2026 ended up above the floor, and the overhead lap
+  // asked for the phone at arm's length).
+  setScene('room');
+  const template = getTemplate('room'), capture = { id: 'c', template: 'room', engine: 'demo6', stats: {}, segments: 0 };
+  let onFrame;
+  const source = { tracking: '6dof', kind: 'demo', info: { label: 'check', depth: true }, overlay: null, start: async (o) => { onFrame = o.onFrame; }, stop() {} };
+  const quiet = console.error;
+  console.error = (...a) => { if (!/save failed/.test(String(a[0]))) quiet(...a); }; // nothing can be saved here
+  const session = new CaptureSession({ capture, template, source, settings: { voice: false, strictness: 'standard' }, speak: () => {} });
+  await session.start();
+  session.beginBounds();
+  // From the middle of the room to each corner in turn (tapped 1 s after it's reached), then once around.
+  const corners = [[-3.6, -3.1], [3.6, -3.1], [3.6, 3.1], [-3.6, 3.1]], looks = [-49.3, 49.3, 130.7, 229.3], events = [], t0 = 40; // t0: seconds since the page was opened
+  const down = (c) => -Math.atan2(1.4, Math.hypot(...c)) / DEG, mark = (i) => 4 + 5 * i, done = mark(3) + 0.5;
+  let wait = null, off = null, real = null, tapped = 0;
+  for (let t = 0.1; t < done + 45; t += 0.1) {
+    let P;
+    if (t < done) {
+      const i = Math.min(3, Math.max(0, Math.floor((t - 4) / 5) + 1)), k = i ? ramp(t, mark(i - 1), mark(i) - 1) : 1;
+      P = heldAt([0, 0], looks[Math.max(0, i - 1)] + k * (looks[i] - looks[Math.max(0, i - 1)]), down(corners[i]), t);
+    } else {
+      const go = ramp(t, done, done + 5), r = 0.12 * Math.max(0, t - done - 5);
+      P = heldAt([2.6 * go * Math.cos(r), 2.2 * Math.sin(r)], 229.3 + 40.7 * go + r / DEG, -17 + 3 * go, t);
+    }
+    const sunk = 0.35 * (1 - ramp(t, done + 8, done + 12)), pose = Float32Array.from(P);
+    pose[13] += sunk;
+    const raw = pose.slice(), k = P[9] > 0.1 ? (P[13] - 0.45) / P[9] : 0; // the bench is wherever it looks
+    const grid = (nx, ny, a = 0.25, b = 8) => { const g = depthGrid(P, INTR_AR, nx, ny, a, b); return { ...g, xyz: xfPoints(xfCompose(xfFromPoses(raw, pose), { yaw: 0, t: [0, sunk, 0] }), g.xyz) }; };
+    onFrame({
+      t: t0 + t, pose, hit: k > 0.3 ? { p: [P[12] - P[8] * k, 0.45 + sunk, P[14] - P[10] * k], n: [0, 1, 0] } : null, trackState: 'ok', intr: INTR_AR, displayIntr: INTR_AR, toScreen: () => null, depth: { median: () => 2, grid },
+      requestAnalysis: () => Promise.resolve(smallPicture(P)),
+      requestCandidate: () => Promise.resolve({ ...smallPicture(P), image: { release() {}, sampleColors: () => null, encodeBoth: () => Promise.reject(new Error('nowhere to save')) } }),
+    });
+    for (let q = 0; q < 4; q++) await null;
+    events.push(...session.events.splice(0).map((e) => ({ t, ...e })));
+    real = session.lastPose[13] - P[13]; // where the floor is in the session's coordinates
+    if (session.boundsDraft) {
+      const p = session.centerFloorPoint();
+      if (t < 0.25) assert.ok(!session.floorKnown() && !p, 'not on AR\'s word alone');
+      if (p) wait ??= t;
+      if (tapped < 4 && t > mark(tapped)) tapped += session.addCorner(p) ? 1 : 0;
+      if (t > done - 0.2) {
+        assert.ok(session.finishBounds());
+        off = [Math.abs(session.bounds.floorY - real), Math.max(...corners.map((c) => Math.min(...session.bounds.poly.map((q) => Math.hypot(q[0] - c[0], q[1] - c[1])))))];
+      }
+    } else if (t < done + 8) assert.ok(!events.some((e) => e.type === 'floorMoved'), 'on the floor: it stays there');
+  }
+  console.error = quiet;
+  const moved = events.filter((e) => e.type === 'floorMoved');
+  assert.ok(wait < 3, `the floor was found after ${wait} s`);
+  assert.ok(off[0] < 0.05 && off[1] < 0.35, `marked ${off.map((o) => (100 * o).toFixed(0)).join(' and ')} cm off the floor and the corners (on the bench: 45 and 150)`);
+  assert.ok(moved.length === 1 && Math.abs(moved[0].by + 0.35) < 0.1, `then it followed the floor once (${JSON.stringify(moved)})`);
+  assert.ok(Math.abs(session.bounds.floorY - real) < 0.06, `${(100 * (session.bounds.floorY - real)).toFixed(0)} cm off at the end`);
+  passed++;
+  console.log(`  ok whole session: the outline is marked on the floor, not on the bench AR takes for it, and follows when AR's heights sink (${(moved[0].t - done - 12).toFixed(0)} s later)`);
+})();
+
 test('smear: how fast the picture moved when a photo was taken, whatever the frame rate, and without position jumps', () => {
   const intr = { fx: 1376, fy: 1376, cx: 960, cy: 430, w: 1920, h: 860 }, deg = 24, real = deg * DEG * intr.fx;
   // Turning at 24°/s. The camera delivers `cam` pictures a second and the phone draws `draw` times; AR moves the

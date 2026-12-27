@@ -266,7 +266,7 @@ export async function captureScreen(root, { captureId, navigate }) {
       if (p && session.floorKnown()) {
         session.addCorner(p);
         feedback();
-      } else toast('Tap a spot on the floor');
+      } else toast(session.floorKnown() ? 'Tap a spot on the floor' : 'Still finding the floor: point the phone at it and move slowly');
     } else if (skipMode) {
       const p = session.surfacePoint(x, y);
       if (p) {
@@ -818,6 +818,9 @@ export async function captureScreen(root, { captureId, navigate }) {
       lostSaid = false;
     } else if (e.type === 'corrected') {
       toast(`Position corrected by ${e.cm} cm`);
+    } else if (e.type === 'floorMoved') {
+      const cm = Math.round(Math.abs(e.by) * 100);
+      toast(`The outline was ${cm} cm ${e.by < 0 ? 'above' : 'below'} the floor and has been moved onto it. The laps' heights are right again.`, 5000);
     } else if (e.type === 'spotSkipped') {
       toast('Skipped a spot that couldn\'t be reached');
     } else if (e.type === 'closeupStarted') {

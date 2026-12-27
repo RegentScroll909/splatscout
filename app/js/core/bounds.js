@@ -198,6 +198,11 @@ export class Bounds {
     return pointInPoly(x, z, this.poly) || distToPoly(x, z, this.poly) <= this.margin;
   }
 
+  /** Inside the outline seen from above, or within `margin` of it, at whatever height. */
+  inPlan(x, z, margin = this.margin) {
+    return !this.poly || pointInPoly(x, z, this.poly) || distToPoly(x, z, this.poly) <= margin;
+  }
+
   skipped(x, y, z) {
     for (const s of this.skips) {
       const dx = x - s[0], dy = y - s[1], dz = z - s[2];
