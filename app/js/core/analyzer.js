@@ -388,3 +388,44 @@ export class SharpnessReference {
     return this.ref > 0 ? Math.min(1.2, s / this.ref) : 1;
   }
 }
+
+/**
+ * How steep a photo's edges are at full size, along x and along y: steps over 2 px against steps over 6 px (log
+ * scale), on 120 small blocks spread over the picture. That is where a smear shows: on the small copy everything
+ * else here looks at, a smear of 3 px is one pixel wide. About -1.3 in a sharp photo, -2 in a smeared one, whatever
+ * the contrast and the light.
+ * @param {Uint8Array|Uint8ClampedArray} px RGBA pixels
+ * @returns {{x: number, y: number} | null} null when there's too little to see (a blank wall)
+ */
+export function edgeSteepness(px, w, h) {
+  const B = 32, R = 3, S = B + 2 * R;
+  if (w < 2 * S || h < 2 * S) return null;
+  const nx = w > h ? 24 : 10, ny = w > h ? 10 : 24;
+  const g = new Int16Array(S * S);
+  let x2 = 0, x6 = 0, y2 = 0, y6 = 0, n = 0;
+  for (let j = 0; j < ny; j++) {
+    for (let i = j % 2; i < nx; i += 2) {
+      const x0 = Math.round(((i + 0.5) / nx) * (w - S)), y0 = Math.round(((j + 0.5) / ny) * (h - S));
+      for (let y = 0, k = 0; y < S; y++) {
+        for (let x = 0, o = ((y0 + y) * w + x0) * 4; x < S; x++, o += 4) g[k++] = (77 * px[o] + 150 * px[o + 1] + 29 * px[o + 2]) >> 8;
+      }
+      for (let y = R; y < R + B; y++) {
+        let p = 0, q = 0, r = 0, s = 0; // whole numbers, summed up row by row: twice as fast
+        for (let k = y * S + R, e = k + B; k < e; k++) {
+          const a = g[k + 1] - g[k - 1], b = g[k + 3] - g[k - 3], c = g[k + S] - g[k - S], d = g[k + 3 * S] - g[k - 3 * S];
+          p = (p + a * a) | 0;
+          q = (q + b * b) | 0;
+          r = (r + c * c) | 0;
+          s = (s + d * d) | 0;
+        }
+        x2 += p;
+        x6 += q;
+        y2 += r;
+        y6 += s;
+      }
+      n += B * B;
+    }
+  }
+  if (Math.min(x6, y6) < 15 * n) return null;
+  return { x: Math.log(x2 / x6), y: Math.log(y2 / y6) };
+}

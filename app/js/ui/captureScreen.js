@@ -923,6 +923,7 @@ export async function captureScreen(root, { captureId, navigate }) {
       debug.textContent =
         `cam ${L.camRes}  track ${L.trackState}  depth ${session.source.info.depth ? 'on' : 'off'}\n` +
         `sharp ${m.sharp.toFixed(0)} rel ${m.relSharp.toFixed(2)}  mean ${m.mean.toFixed(0)} clip ${(m.clipHi * 100).toFixed(1)}%\n` +
+        (m.viewSpeed != null || m.smear != null ? `view ${m.viewSpeed == null ? '-' : m.viewSpeed.toFixed(0)} px/s  last photo's smear ${m.smear == null ? '-' : m.smear.toFixed(1)} px\n` : '') +
         `tex ${m.texture.toFixed(3)} spread ${m.textureSpread.toFixed(2)}  rot ${m.rotSpeed.toFixed(1)}°/s  lin ${m.linSpeed == null ? '-' : m.linSpeed.toFixed(2)}\n` +
         `flow ${m.flowSpeed.toFixed(3)}  depth ${m.depthMed ? m.depthMed.toFixed(2) : '-'}m  h ${L.height == null ? '-' : L.height.toFixed(2)}m  floor ${session.floorHeight().toFixed(2)}\n` +
         `vox ${session.voxels.vox.size} solid ${vs.solid} out ${vs.outside}  q ${vs.q0}/${vs.q1}/${vs.q2}/${vs.q3}\n` +

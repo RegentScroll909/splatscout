@@ -7,7 +7,8 @@ import { execFileSync } from 'node:child_process';
 
 import { poseFromEuler } from '../app/js/sources/orientation.js';
 import { poseForward, poseUp, poseRight, poseLookDir, projectPoint, projectionFromIntrinsics, intrinsicsFromProjection, angularVelocity, transformDir, DEG, v3 } from '../app/js/core/math.js';
-import { analyzeImage, FlowTracker } from '../app/js/core/analyzer.js';
+import { analyzeImage, FlowTracker, edgeSteepness } from '../app/js/core/analyzer.js';
+import { SMEARED_PX, SmearGauge, viewShift } from '../app/js/core/motion.js';
 import { DirectionSphere, VoxelMap } from '../app/js/core/coverage.js';
 import { Keyframer } from '../app/js/core/keyframer.js';
 import { colmapText, transformsJson } from '../app/js/core/formats.js';
@@ -701,6 +702,102 @@ test('keyframer novelty grows with rotation and translation', () => {
   assert.ok(k.novelty({ t: 0.1, pose: p0, depthMed: 2 }) < 0.1);
   assert.ok(k.novelty({ t: 0.5, pose: poseLookDir([0, 1.5, 0], [Math.sin(10 * DEG), 0, -Math.cos(10 * DEG)]), depthMed: 2 }) >= 1);
   assert.ok(k.novelty({ t: 0.5, pose: poseLookDir([0.3, 1.5, 0], [0, 0, -1]), depthMed: 2 }) >= 1);
+});
+
+/** The picture dragged by n px: along x, or with `along` = its width along y. */
+const drag = (g, n, along = 1) => g.map((_, k) => {
+  let v = 0;
+  for (let i = 0; i < n; i++) v += g[Math.min(g.length - 1, k + i * along)];
+  return v / n;
+});
+const asRgba = (g, shade = (v) => v) => {
+  const px = new Uint8Array(4 * g.length).fill(255);
+  g.forEach((v, k) => px.fill(shade(v), 4 * k, 4 * k + 3));
+  return px;
+};
+
+test('smear: a dragged photo shows at full size, in the direction it was dragged', () => {
+  for (const [w, h] of [[960, 430], [430, 960]]) {
+    const g = texture(w, h, 7), of = (p, shade) => edgeSteepness(asRgba(p, shade), w, h);
+    const sharp = of(g), across = of(drag(g, 5)), down = of(drag(g, 5, w));
+    assert.ok(across.x < sharp.x - 0.5 && Math.abs(across.y - sharp.y) < 0.05, `dragged sideways: ${JSON.stringify([sharp, across])}`);
+    assert.ok(down.y < sharp.y - 0.5 && Math.abs(down.x - sharp.x) < 0.05, `dragged down: ${JSON.stringify([sharp, down])}`);
+    // Contrast and light don't count, and a blank wall says nothing.
+    const dim = of(g, (v) => 40 + 0.3 * v);
+    assert.ok(Math.abs(dim.x - sharp.x) < 0.02 && Math.abs(dim.y - sharp.y) < 0.02);
+    assert.equal(of(new Uint8Array(w * h).fill(170)), null);
+    // How far it was dragged, from its edges, how fast the picture moved, and a sharp look a moment before. Without
+    // one (or when it's too long ago to be the same view) the guess is on the low side.
+    for (const n of [1, 3, 5]) {
+      const e = of(drag(g, n)), G = new SmearGauge(), alone = new SmearGauge().judge(e, n * 120, 0).px;
+      G.judge(sharp, 120, 0);
+      const { px } = G.judge(e, n * 120, 0.3);
+      assert.ok(Math.abs(px - n) < 1, `${n} px judged as ${px.toFixed(1)}`);
+      assert.ok(alone > 0.6 * n && alone < n + 0.3, `${n} px on its own judged as ${alone.toFixed(1)}`);
+      assert.equal(G.judge(e, n * 120, 5).px, alone);
+    }
+    // The small copy the app went by before: 5 px still count as over half as sharp, which passed as a good photo.
+    const small = (p) => analyzeImage(Uint8Array.from({ length: Math.floor(w / 3) * Math.floor(h / 3) }, (_, k) => p[(3 * Math.floor(k / Math.floor(w / 3)) + 1) * w + 3 * (k % Math.floor(w / 3)) + 1]), Math.floor(w / 3), Math.floor(h / 3)).sharp;
+    assert.ok(small(drag(g, 5)) / small(g) > 0.5);
+  }
+});
+
+test('smear: a camera with softer pictures is judged against its own best', () => {
+  const G = new SmearGauge(), usual = { x: -2.05, y: -2 };
+  const first = G.judge(usual, 150, 0).px;
+  for (let i = 0; i < 20; i++) G.judge(usual, 150, 0.12 * i);
+  const px = G.judge(usual, 150, 3).px;
+  assert.ok(first > 2 && px < 1.7, `${first.toFixed(1)} px at first, then ${px.toFixed(1)}`);
+  assert.ok(G.judge({ x: -2.5, y: -2 }, 600, 3.1).px >= SMEARED_PX, 'and its smeared ones still show');
+});
+
+test('smear: the picture\'s motion adds up turning and walking the right way round', () => {
+  const at = (deg, x = 0) => poseLookDir([x, 1.4, 0], [Math.sin(deg * DEG), 0, -Math.cos(deg * DEG)]);
+  const shift = (a, b) => viewShift(a, b, 2, INTR_AR), px = INTR_AR.fx;
+  assert.ok(shift(at(3), at(3)) < 0.01);
+  assert.ok(Math.abs(shift(at(0), at(0, 0.1)) - 0.05 * px) < 1, '10 cm sideways, 2 m from the wall');
+  assert.ok(shift(at(0), at(1)) > px * DEG && shift(at(0), at(1)) < 1.15 * px * DEG, 'one degree');
+  // Circling something 2 m away: what the step moves, the turn takes back.
+  assert.ok(shift(at(0), at(-2.86, 0.1)) < 0.15 * shift(at(0), at(0, 0.1)));
+  assert.ok(shift(at(0), at(2.86, 0.1)) > 1.9 * shift(at(0), at(0, 0.1)));
+});
+
+test('keyframer: with the smear known, it waits for a calm moment close by, and takes the best one if there is none', () => {
+  // Past a wall 2 m away at 0.3 m/s: a photo is due every 20 cm.
+  const at = (t) => poseLookDir([0.3 * t, 1.4, 0], [0, 0, -1]);
+  const walk = (smear, judge = (px) => ({ px, steady: -px, drop: 0 })) => {
+    const k = new Keyframer({ hfovDeg: 65, tracking: '6dof' }), photos = [];
+    k.committed({ t: 0, pose: at(0), odo: 0 });
+    for (let t = 0.03, look = 0, last = 0; t < 14; t += 0.03) {
+      const novelty = k.novelty({ t, pose: at(t), depthMed: 2 });
+      if ((novelty < 0.6 && !k.seeking) || t - look < k.lookEvery - 1e-6) continue;
+      look = t;
+      const j = judge(smear(t), t);
+      const d = k.offer({ t, relSharp: 1, blurRisk: 0.3, ok: true, novelty, smear: j.px, steady: j.steady, drop: j.drop, data: smear(t) });
+      if (!d) continue;
+      const c = d.commit;
+      photos.push({ px: c.data, gap: (0.3 * (c.t - last)) / 0.2, rushed: d.rushed });
+      last = c.t;
+      k.committed({ t: c.t, pose: at(c.t), odo: 0 });
+    }
+    return photos;
+  };
+  const most = (l, f) => Math.max(...l.map(f)).toFixed(2);
+  const calm = walk(() => 1.3);
+  assert.ok(calm.length >= 19 && calm.every((p) => p.gap < 1.1), `calm: ${calm.length} photos, at most ${most(calm, (p) => p.gap)} apart`);
+  // A shaking hand, smeared by 1 to 4.6 px: half of all moments are over 2.8.
+  const shaky = walk((t) => 2.8 + 1.8 * Math.sin(t * 9));
+  assert.ok(shaky.length >= 16 && shaky.every((p) => p.px <= 2.5 && p.gap < 1.35), `shaky: ${shaky.length} photos, up to ${most(shaky, (p) => p.px)} px, ${most(shaky, (p) => p.gap)} apart`);
+  // Too fast all the time: no hole, the least smeared one, and not called rushed (its smear is marked).
+  const fast = walk((t) => 4.4 + Math.sin(t * 9));
+  assert.ok(fast.length >= 13 && fast.every((p) => p.px < 4.6 && p.gap < 1.65 && !p.rushed), `fast: ${fast.length} photos, up to ${most(fast, (p) => p.px)} px, ${most(fast, (p) => p.gap)} apart`);
+  // Crisp print dragged by 3 px still has steeper edges than most sharp photos (measured on a real one, dragged by 1 to
+  // 5 px). On its own it passes as sharp; next to the calm moment just before, it doesn't.
+  const print = [-0.93, -1.04, -1.18, -1.33, -1.46], edges = (px) => ({ x: print[Math.floor(px) - 1] + (px % 1) * (print[Math.min(4, Math.floor(px))] - print[Math.floor(px) - 1]), y: -0.81 });
+  assert.ok(new SmearGauge().judge(edges(3), 360, 0).px < 1.8, 'on its own');
+  const G = new SmearGauge(), hand = (t) => Math.max(1, 2.6 + 1.8 * Math.sin(t * 9));
+  const poster = walk(hand, (px, t) => G.judge(edges(px), px * 120, t)), dragged = poster.filter((p) => p.px > 2.3).length;
+  assert.ok(poster.length >= 16 && dragged <= 1 && poster.every((p) => p.gap < 1.5), `crisp print: ${dragged} of ${poster.length} dragged, up to ${most(poster, (p) => p.px)} px, ${most(poster, (p) => p.gap)} apart`);
 });
 
 test('coach prioritises critical issues and has hysteresis', () => {
@@ -2005,6 +2102,70 @@ await (async () => {
   assert.equal(session.viewSpace, 100, 'and the first part\'s map is on screen again');
   passed++;
   console.log('  ok whole session: a loss at the ceiling, a new part by itself, and its map back once it is lined up');
+})();
+
+test('smear: how fast the picture moved when a photo was taken, whatever the frame rate, and without position jumps', () => {
+  const intr = { fx: 1376, fy: 1376, cx: 960, cy: 430, w: 1920, h: 860 }, deg = 24, real = deg * DEG * intr.fx;
+  // Turning at 24°/s. The camera delivers `cam` pictures a second and the phone draws `draw` times; AR moves the
+  // map by `jump` metres right at the photo, or one frame after it.
+  const at = (cam, draw, jump = 0, late = 0) => {
+    const s = Object.assign(Object.create(CaptureSession.prototype), { trail: [], framed: null, viewSpeed: null, depthMed: 2 }), shot = { t: 1, pose: null, motion: null };
+    for (let k = 0; k <= draw * 1.2; k++) {
+      const t = k / draw, c = Math.floor(t * cam + 1e-6) / cam, a = deg * c * DEG, x = t > 1 - 1e-6 + late ? jump : 0;
+      const pose = Float32Array.from(poseLookDir([x, 1.4, 0], [Math.sin(a), 0, -Math.cos(a)]));
+      s._trackView(t, pose, intr);
+      if (!shot.pose && t > 1 - 1e-6) s.framed = Object.assign(shot, { t, pose, motion: s.viewSpeed });
+    }
+    return shot.motion / real;
+  };
+  for (const [cam, draw] of [[30, 30], [60, 60], [30, 60], [30, 120], [24, 60], [15, 60]]) {
+    const v = at(cam, draw);
+    assert.ok(v > 0.75 && v < 1.35, `${cam} pictures and ${draw} frames a second: ${v.toFixed(2)} of the real speed`);
+  }
+  for (const late of [0, 0.02]) assert.ok(Math.abs(at(30, 30, 0.3, late) - 1) < 0.2, `a jump ${late ? 'after' : 'at'} the photo: ${at(30, 30, 0.3, late).toFixed(2)}`);
+});
+
+await (async () => {
+  // A whole session with full-size photos at hand, as in AR mode, exposed for 1/120 s each. With a camera like the
+  // Pixel's, turning at 24°/s drags them by 5 px: they're marked, the screen and the voice say so, and that stops once the turns are slower again.
+  setScene('room');
+  const w = 1920, h = 860, intr = { fx: 1376, fy: 1376, cx: w / 2, cy: h / 2, w, h }, g = texture(w, h, 7), taken = new Map(), said = [], shown = [];
+  const photo = (n) => taken.get(n) || taken.set(n, asRgba(drag(g, n))).get(n);
+  let onFrame;
+  const source = { tracking: '6dof', kind: 'demo', info: { label: 'check', depth: true }, overlay: null, start: async (o) => { onFrame = o.onFrame; }, stop() {} };
+  const quiet = console.error;
+  console.error = (...a) => { if (!/save failed/.test(String(a[0]))) quiet(...a); }; // nothing can be saved here
+  const session = new CaptureSession({ capture: { id: 'c', template: 'room', engine: 'demo6', stats: {}, segments: 0 }, template: getTemplate('room'), source, settings: { voice: true, strictness: 'standard' }, speak: (v) => said.push([t, v]) });
+  await session.start();
+  let t = 0;
+  const speed = (at) => (at > 12 && at < 24 ? 24 : 6), a = [0, 0];
+  for (t = 0.05; t < 36; t += 0.05) {
+    a.push(a.at(-1) + speed(t) * 0.05);
+    const P = poseLookDir([0.3 * Math.cos(0.2 * t), 1.4, 0.3 * Math.sin(0.2 * t)], [Math.sin(a.at(-1) * DEG), -0.12, -Math.cos(a.at(-1) * DEG)]), n = Math.max(1, Math.round((speed(t) * DEG * intr.fx) / 120));
+    let im = null;
+    const picture = () => (im = im || smallPicture(P));
+    onFrame({
+      t, pose: Float32Array.from(P), hit: null, trackState: 'ok', intr, displayIntr: intr, toScreen: () => null, depth: { median: () => 2, grid: (nx, ny, lo = 0.25, hi = 8) => depthGrid(P, intr, nx, ny, lo, hi) },
+      requestAnalysis: () => Promise.resolve(picture()),
+      requestCandidate: () => Promise.resolve({ ...picture(), image: { rgba: photo(n), w, h, release() {}, sampleColors: () => null, encodeBoth: () => Promise.reject(new Error('nowhere to save')) } }),
+    });
+    for (let k = 0; k < 4; k++) await null;
+    session.events.length = 0;
+    if (session.live.primary) shown.push([t, session.live.primary.id, session.live.chips.sharp.value]);
+  }
+  console.error = quiet;
+  const between = (l, from, to, at) => l.filter((x) => at(x) > from && at(x) < to), photos = (from, to) => between(session.frames, from, to, (f) => session.t0 + f.t);
+  const slow = [...photos(0, 12), ...photos(24.3, 36)], fast = photos(12.3, 24), marked = (f) => f.flags.includes('blurry');
+  assert.ok(slow.length >= 15 && fast.length >= 15, `${slow.length} and ${fast.length} photos`);
+  assert.ok(slow.every((f) => f.m.smear < 2 && !marked(f)), `turning slowly: up to ${Math.max(...slow.map((f) => f.m.smear))} px`);
+  assert.ok(fast.every((f) => f.m.smear > 3 && f.m.smear < 6.5) && fast.filter(marked).length > 0.8 * fast.length, `turning fast: ${Math.min(...fast.map((f) => f.m.smear))} to ${Math.max(...fast.map((f) => f.m.smear))} px, ${fast.filter(marked).length} of ${fast.length} marked`);
+  assert.ok(fast.every((f) => Math.abs(f.m.viewSpeed - 24 * DEG * intr.fx) < 120 && f.m.edgeX < f.m.edgeY - 0.4 && f.m.edgeDrop >= 0), 'with what it was judged by');
+  const hint = shown.filter((x) => x[1] === 'smear').map((x) => x[0]);
+  assert.ok(hint.length && hint[0] > 12.5 && hint[0] < 17 && hint.at(-1) < 32, `the hint: from ${hint[0]} to ${hint.at(-1)} s`);
+  assert.ok(said.some(([at, v]) => /smearing/.test(v) && at > 12.5 && at < 25), 'spoken as well');
+  assert.ok(between(shown, 14, 24, (x) => x[0]).every((x) => x[2] !== 'ok') && shown.some((x) => x[2] === 'smeared') && shown.at(-1)[2] === 'ok');
+  passed++;
+  console.log('  ok whole session: photos smeared by turning too fast are marked, and the app says so until it\'s slower again');
 })();
 
 /** Looking out at the wall next to spot k of n on a lap of the practice room, in an AR session that's S⁻¹ off: the frames and pictures, and where the phone is in it. */

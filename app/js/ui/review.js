@@ -176,7 +176,7 @@ export async function reviewScreen(root, { captureId, navigate }) {
       const m = f.m || {};
       mount(info,
         h('div.mono', `#${f.seq} · ${f.intr ? `${f.intr.w}×${f.intr.h}` : ''} · ${fmtBytes(f.size || 0)} · ${f.pass}`),
-        h('div.small', `Sharpness ${Math.round((m.relSharp || 0) * 100)}% · brightness ${Math.round(m.mean || 0)} · glare ${((m.clipHi || 0) * 100).toFixed(1)}% · detail ${(m.texture || 0).toFixed(3)}`),
+        h('div.small', `${m.smear == null ? `Sharpness ${Math.round((m.relSharp || 0) * 100)}%` : m.smear < 2.5 ? 'Sharp' : `Smeared by about ${Math.round(m.smear)} px`} · brightness ${Math.round(m.mean || 0)} · glare ${((m.clipHi || 0) * 100).toFixed(1)}% · detail ${(m.texture || 0).toFixed(3)}`),
         h('div.small', `Turning ${Math.round(m.rotSpeed || 0)}°/s` + (m.linSpeed != null ? ` · moving ${m.linSpeed.toFixed(2)} m/s` : '') + (f.baseline != null ? ` · ${(f.baseline * 100).toFixed(0)} cm from previous` : '')),
         f.flags && f.flags.length ? h('div.small.warn-text', 'Flags: ' + f.flags.map((x) => FLAG_LABEL[x] || x).join(', ')) : null,
       );
@@ -490,7 +490,7 @@ function timeline(frames) {
   if (!n) return c;
   const w = 1000 / n;
   frames.forEach((f, i) => {
-    const s = Math.min(1, (f.m && f.m.relSharp) || 0);
+    const s = f.m && f.m.smear != null ? Math.max(0.1, Math.min(1, 1.3 - 0.2 * f.m.smear)) : Math.min(1, (f.m && f.m.relSharp) || 0);
     const bad = isBlurry(f);
     const warn = f.flags && f.flags.length && !bad;
     ctx.fillStyle = bad ? '#f26d6d' : warn ? '#f5b942' : '#3ddcff';

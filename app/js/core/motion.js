@@ -89,3 +89,89 @@ export function blurRisk(rotSpeedDeg, linSpeed, depthM, intr) {
   const px = (ang * f) / 60;
   return clamp((px - 1.5) / 6.5, 0, 1);
 }
+
+// Five spots of a photo: its middle, and halfway out to the corners (rolling the phone moves only those).
+const SPOTS = [[0, 0], [-0.25, -0.25], [0.25, -0.25], [-0.25, 0.25], [0.25, 0.25]];
+
+/**
+ * How far the picture moves between two camera poses: px in the photo, for surfaces `depth` metres away (average of
+ * five spots). Turning and walking can cancel out, as when circling something, which adding up their speeds misses.
+ * @param {ArrayLike<number>} a camera-to-world pose (column-major)
+ * @param {ArrayLike<number>} b
+ * @param {number} depth
+ * @param {{fx:number, fy:number, w:number, h:number}} intr
+ */
+export function viewShift(a, b, depth, intr) {
+  let sum = 0, n = 0;
+  for (const [u, v] of SPOTS) {
+    const px = u * intr.w, py = v * intr.h;
+    const x = (px / intr.fx) * depth, y = (py / intr.fy) * depth;
+    const dx = a[12] + a[0] * x + a[4] * y - a[8] * depth - b[12];
+    const dy = a[13] + a[1] * x + a[5] * y - a[9] * depth - b[13];
+    const dz = a[14] + a[2] * x + a[6] * y - a[10] * depth - b[14];
+    const z = -(dx * b[8] + dy * b[9] + dz * b[10]);
+    if (z < 0.05) continue;
+    sum += Math.hypot((intr.fx * (dx * b[0] + dy * b[1] + dz * b[2])) / z - px, (intr.fy * (dx * b[4] + dy * b[5] + dz * b[6])) / z - py);
+    n++;
+  }
+  return n ? sum / n : 0;
+}
+
+// The score a photo gets, and what photos with that score really were (px of smear). Fitted to 9,869 photos of 15
+// real scans: how smeared each one is shows in the same spots of the building seen by its other photos.
+const SMEAR = { base: -9.35, soft: -5.44, sharp: 2.03, motion: 1.6, drop: 4.5 };
+const SMEAR_PX = [[-4, 1.15], [-2.7, 1.27], [-2.15, 1.43], [-1.7, 1.7], [-1.2, 1.95], [-0.65, 2.2], [-0.1, 2.5], [0.45, 2.9], [0.95, 3.35], [1.45, 3.65], [2.1, 4], [2.9, 4.6], [3.7, 5.2], [6, 7]];
+// How long a look is compared with the ones before it (s): long enough for a shaking hand to have had a calm moment,
+// short enough to be the same part of the room.
+const COMPARE = 1.5;
+// The sharpest fifth of every one of those scans was steeper than this. A camera that never gets there is a softer
+// one, and is judged against its own best.
+const SOFTEST = -1.7;
+
+/** From this many px on, a photo is marked as blurry. */
+export const SMEARED_PX = 3.5;
+
+/**
+ * Judges how smeared a photo is, from its edges at full size (edgeSteepness), how fast the picture moved, and how
+ * steep the edges were a moment before.
+ */
+export class SmearGauge {
+  constructor() {
+    this.seen = []; // the softer direction of the last 120 looks
+    this.recent = []; // the looks of the last COMPARE seconds
+  }
+
+  /**
+   * @param {{x:number, y:number}} edge
+   * @param {number|null} motion px/s in the photo when it was taken (viewShift)
+   * @param {number} t when it was taken (s)
+   * @returns {{px:number, steady:number, drop:number}} px: the estimated smear (sharp: under 2). steady: for choosing
+   *   between moments a fraction of a second apart, higher is sharper. drop: how much steeper the edges were a moment
+   *   before (0: these are the steepest).
+   */
+  judge(edge, motion, t) {
+    // A moving camera smears one direction and leaves the one across it alone: the softer one tells how much, and
+    // a sharp one beside it says that it's motion, not a soft subject.
+    let soft = Math.min(edge.x, edge.y), sharp = Math.max(edge.x, edge.y);
+    const fast = Math.log(1 + (motion == null ? 250 : Math.max(0, motion)) / 100);
+    const steady = soft + 0.3 * sharp - 0.07 * fast;
+    // Crisp print still looks fairly crisp when it's smeared by 3 px, softer things never do: that the same part of
+    // the room had steeper edges a moment ago tells the two apart.
+    this.recent = this.recent.filter((r) => r.t <= t && t - r.t <= COMPARE);
+    this.recent.push({ t, ...edge });
+    const drop = Math.max(...this.recent.map((r) => Math.max(r.x - edge.x, r.y - edge.y)));
+    this.seen.push(soft);
+    if (this.seen.length > 120) this.seen.shift();
+    if (this.seen.length >= 15) {
+      const best = [...this.seen].sort((p, q) => p - q)[Math.floor(this.seen.length * 0.8)];
+      const lift = clamp(SOFTEST - best, 0, 0.5);
+      soft += lift;
+      sharp += lift;
+    }
+    const s = SMEAR.base + SMEAR.soft * soft + SMEAR.sharp * sharp + SMEAR.motion * fast + SMEAR.drop * drop;
+    let i = 1;
+    while (i < SMEAR_PX.length - 1 && s > SMEAR_PX[i][0]) i++;
+    const [a, p] = SMEAR_PX[i - 1], [b, q] = SMEAR_PX[i];
+    return { px: p + clamp((s - a) / (b - a), 0, 1) * (q - p), steady, drop };
+  }
+}

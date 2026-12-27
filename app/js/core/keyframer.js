@@ -8,10 +8,12 @@ import { DEG, clamp, poseForward, posePosition, angleBetween, v3 } from './math.
 // overlap: scales the spacing between photos. minRelSharp: sharpness (relative to the best recent
 // frames) that counts as good. calmRisk: predicted motion blur below which a frame counts as good
 // regardless (a plain wall is never "sharp"). window: how long to look for a better frame once due.
+// sharpPx, finePx: with the smear measured on the full-size photo (AR mode), what is taken at once and what is
+// good enough after a look around.
 export const STRICTNESS = {
-  relaxed: { overlap: 1.2, minRelSharp: 0.45, calmRisk: 0.35, window: 0.35 },
-  standard: { overlap: 1.0, minRelSharp: 0.55, calmRisk: 0.25, window: 0.45 },
-  strict: { overlap: 0.8, minRelSharp: 0.7, calmRisk: 0.15, window: 0.6 },
+  relaxed: { overlap: 1.2, minRelSharp: 0.45, calmRisk: 0.35, window: 0.35, sharpPx: 2.1, finePx: 2.7 },
+  standard: { overlap: 1.0, minRelSharp: 0.55, calmRisk: 0.25, window: 0.45, sharpPx: 1.8, finePx: 2.2 },
+  strict: { overlap: 0.8, minRelSharp: 0.7, calmRisk: 0.15, window: 0.6, sharpPx: 1.6, finePx: 1.9 },
 };
 
 export class Keyframer {
@@ -47,6 +49,11 @@ export class Keyframer {
     this.forced = true;
   }
 
+  /** Seconds from one look to the next: a little more often while every moment so far is smeared. */
+  get lookEvery() {
+    return this.best && this.best.smear > this.cfg.finePx ? 0.09 : 0.12;
+  }
+
   /** Accumulate image motion between analysis ticks (camera mode). */
   addDisplacement(widths) {
     this.disp += widths;
@@ -78,7 +85,9 @@ export class Keyframer {
 
   /**
    * Feed one evaluated candidate frame while a keyframe is due.
-   * @param c {t, relSharp, blurRisk (0..1), ok (exposure/texture acceptable), novelty, data}
+   * @param c {t, relSharp, blurRisk (0..1), ok (exposure/texture acceptable), novelty, data}, in AR mode also
+   *   smear (px), steady (higher = sharper) and drop (0 = as sharp as any moment just before), measured on the
+   *   full-size photo (motion.js, SmearGauge)
    * @returns {null | {commit: candidate, rushed: boolean}} when a frame should be committed now.
    */
   offer(c) {
@@ -94,7 +103,8 @@ export class Keyframer {
       this.best = null;
     }
     const q = quality(c);
-    if (c.ok && (!this.best || q > this.best.q)) {
+    const measured = c.steady != null && this.best && this.best.steady != null;
+    if (c.ok && (!this.best || (measured ? c.steady > this.best.steady : q > this.best.q))) {
       if (this.best && this.best.data && this.best.data.release) this.best.data.release();
       this.best = { ...c, q };
     } else if (c.data && c.data.release) {
@@ -103,6 +113,15 @@ export class Keyframer {
     const waited = c.t - this.seekStart;
     const b = this.best;
     if (!b) return null;
+    if (b.smear != null) {
+      // A sharp one is taken at the usual spacing, if no moment just before was clearly sharper: a hand that shakes
+      // has calm moments, and the next one is a few tenths of a second away. While all of them are smeared, it looks
+      // further. If no calm one comes before the step gets too wide for good overlap, the best one has to do.
+      const due = c.novelty >= 1 && (waited >= this.cfg.window || c.novelty >= 1.1);
+      const calm = b.smear <= this.cfg.sharpPx && b.drop <= 0.1;
+      if ((c.novelty >= 0.85 && calm) || (due && b.smear <= this.cfg.finePx)) return this._take(false);
+      return c.novelty >= 1.5 || waited > 2 ? this._take(false) : null;
+    }
     // "Good": sharp relative to recent frames, or taken while the camera was calm (then a low score
     // just means a plain surface, not blur).
     const good = b.relSharp >= this.cfg.minRelSharp || b.blurRisk < this.cfg.calmRisk;

@@ -38,6 +38,9 @@ building interiors well enough to make **clean Gaussian splats**. While you scan
   filtered out and carved away.
 - **Takes the photos for you, while you walk.** It keeps the sharpest frame of each stretch once you've
   moved far enough for good overlap, without making you stop, and skips blurry, dark and duplicate frames.
+  In AR mode it reads from the full-size picture how far each photo is smeared by motion (Dec 2026): out of a
+  shaky stretch it takes the calm moment, photos that are smeared all the same are marked (*Blurry* in the
+  gallery), and when that keeps happening it says "Photos are smearing: go slower".
 - **Coaches you live**, one instruction at a time: slow down, you're turning in place, too close, blank
   wall, window blowing out, tracking lost, only ceiling in view, gap in overlap, wrong height for this pass… Optional
   voice coaching.
@@ -936,6 +939,28 @@ Tested on this PC:
 - **Tuned on your first real Pixel captures**: in v1, photos came every 2.2 s (median) because a photo was only
   attempted once the phone was nearly still. 2.0 evaluates frames while you move and uses a blur model
   calibrated to the AR camera's real focal length.
+- **Smeared photos (December 2026)**, on 9,848 photos of 15 real scans. How smeared each one really is shows in the
+  same spots of the building seen by the scan's other photos: 17 % were smeared by 3 px or more, and the app had marked
+  74 photos as blurry in all. It judged a copy a third the size, where 3 px are one. In AR mode it now looks at how steep
+  the edges are in the full-size picture, along and across, at how fast the picture moved at that moment, and at how
+  steep the edges were in the last second and a half.
+  - The sharper one of two neighbouring photos: found in 91 % of 1,997 pairs (71 % before).
+  - Choosing between moments, simulated with the app's own code on real photos (a hand as in the real scans, turns of 2
+    to 30° a second, changing light): photos smeared by 3 px or more go from 13 % to 8 %, by 6 px or more from 4 % to
+    2 %, with 5 % fewer photos. The app's whole capture session in a hand that shakes a lot (72 walks): 4 px or more go
+    from 13 % to 8 % of the photos, better in 27 walks and worse in none. What's left is turning too fast, where every
+    moment is smeared.
+  - Marked as blurry: 6 % of the photos. 76 % of those are smeared by 3 px or more and 94 % by 2 or more. The mark
+    finds two in five photos smeared by 4 px or more (3 % before), so an unmarked photo can still be soft.
+  - "Photos are smearing: go slower" would have come up 87 times in 154 minutes of scanning, never in two of the scans
+    and 21 times in the worst. 84 % of the time the last four photos really were smeared (2.5 px or more on average,
+    true of 24 % of all runs of four).
+  - A look costs 3 to 5 ms on a processor 4 to 6 times slower than this PC's.
+  - In a real browser, with a pretend AR phone that hands over real photos: no marks at 6° a second; at 26°, every photo
+    dragged by 5 px, it read 2.4 to 6 px and marked 13 of 31, the hint came within 2 seconds and was gone 2 seconds after
+    slowing down.
+
+  The practice room and camera mode have no full-size pixels at hand and work as before. Not yet tried: the Pixel.
 - **Pose export checked with COLMAP 4.2**: the exported model loads directly. Triangulating with the app's poses
   held fixed gives 0.65 px mean reprojection error. COLMAP's own SfM agrees with the exported camera positions
   to a median of 1.5 mm.
@@ -947,6 +972,9 @@ Not yet tested, because it needs real hardware: a live ARCore session on your Pi
 - If AR photos ever come out **upside down**, turn off Settings → *AR frame orientation fix*.
 - Coaching thresholds (speed, blur) may want small tweaks once real indoor footage is in. Settings →
   *Photo pace* gives three presets.
+- Smeared photos (Dec 2026): every AR photo now records its smear and what it was judged by (`smear`, `viewSpeed`, `edgeX`,
+  `edgeY` and `edgeDrop` under `metrics` in the export), so the next scan can show whether the numbers hold. If "Photos are smearing"
+  comes up while the photos look sharp, the limits in `app/js/core/motion.js` (`SMEAR`) are what to change.
 - Marking corners relies on ARCore finding the floor: point the phone at the floor and move it slowly until the
   cursor appears.
 - Photo matching (2.2) was tuned on rendered scenes. Real hallways have exposure changes, motion blur and

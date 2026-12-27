@@ -1,11 +1,11 @@
 // The capture engine: consumes frames from a source (AR, camera or practice), analyses quality,
 // tracks coverage, picks sharp keyframes, guides and coaches the user, and saves photos.
 
-import { analyzeImage, downsample2, FlowTracker, SharpnessReference } from '../core/analyzer.js';
+import { analyzeImage, downsample2, FlowTracker, SharpnessReference, edgeSteepness } from '../core/analyzer.js';
 import { DirectionSphere, VoxelMap } from '../core/coverage.js';
 import { Keyframer } from '../core/keyframer.js';
 import { Coach } from '../core/coach.js';
-import { MotionWindow, Parallax3DoF, blurRisk } from '../core/motion.js';
+import { MotionWindow, Parallax3DoF, SMEARED_PX, SmearGauge, blurRisk, viewShift } from '../core/motion.js';
 import { heightHint } from '../core/plans.js';
 import { Bounds, polyArea, polyCentroid } from '../core/bounds.js';
 import { Guide } from '../core/guide.js';
@@ -80,6 +80,11 @@ export class CaptureSession {
     this.coach = new Coach({ strictness: settings.strictness, speak: settings.voice ? speak : null });
     this.flow = new FlowTracker();
     this.sharpRef = new SharpnessReference();
+    this.smearGauge = new SmearGauge();
+    this.trail = []; // the last few frames' poses
+    this.viewSpeed = null; // how fast the picture moves right now (px/s in the photo)
+    this.framed = null; // the photo being looked at, until the frame after it tells how fast it went on moving
+    this.smearing = { t: -9, share: 0, on: false, px: null }; // the photos just taken: are most of them smeared?
     this.motionWin = new MotionWindow(3);
     this.par3 = null;
     this.fovV = 60; // degrees, until the first frame tells
@@ -403,6 +408,8 @@ export class CaptureSession {
     this.floorY = null;
     this.startY = null;
     this.prevPose = null;
+    this.trail = [];
+    this.framed = null;
     this.lastAnalysis = null;
     this._center = null;
     this._voxVersion = -1;
@@ -791,6 +798,7 @@ export class CaptureSession {
       }
     }
     this.prevPose = pose;
+    if (this.sixdof && fi.intr) this._trackView(t, pose, fi.intr);
     if (this.startY === null && tracked6) this.startY = pos[1];
 
     // Floor: horizontal AR hits well below the phone (the lowest ones, so tabletops don't count).
@@ -888,15 +896,16 @@ export class CaptureSession {
       const kstate = { t, pose, odo: this.par3 ? this.par3.odo : 0, depthMed: this.depthMed };
       const novelty = this.keyframer.novelty(kstate);
       const want = this.manualPending || novelty >= 0.6 || this.keyframer.seeking;
-      if (want && t - (this.lastCand || 0) >= 0.12) {
+      if (want && t - (this.lastCand || 0) >= this.keyframer.lookEvery) {
         const risk = blurRisk(this.rotSpeed, this.linSpeed, this.depthMed || 2.5, fi.intr);
         const snap = {
           t, pose: pose.slice(), intr: { ...fi.intr }, novelty, risk, tracked: tracked6,
           rotSpeed: this.rotSpeed, linSpeed: this.linSpeed, depthMed: this.depthMed,
           odo: this.par3 ? this.par3.odo : 0, height: this.live.height,
           depth: fi.depth && tracked6 ? fi.depth.grid(40, 30) : null,
-          manual: this.manualPending, pass: this.pass.id, gen: this.frameGen,
+          manual: this.manualPending, pass: this.pass.id, gen: this.frameGen, motion: this.viewSpeed,
         };
+        this.framed = snap;
         this.manualPending = false;
         this.candidatePending = true;
         this.lastCand = t;
@@ -931,12 +940,40 @@ export class CaptureSession {
   }
 
   /**
+   * How fast the picture is moving across the photo right now, from the poses of single frames. The speeds the
+   * guidance uses are smoothed over several frames, and a hand shakes faster than that.
+   */
+  _trackView(t, pose, intr) {
+    const depth = this.depthMed || 2.5, T = this.trail, prev = T.at(-1);
+    // The very same pose again: the phone drew faster than its camera delivers pictures. Nothing new.
+    if (prev && t - prev.t < 0.1 && prev.pose.every((v, i) => v === pose[i])) return;
+    // Against the frame about 1/30 s ago: from one drawn right after another, the difference is mostly noise.
+    while (T.length > 1 && t - T[1].t >= 0.028) T.shift();
+    const dt = T.length ? t - T[0].t : 0;
+    this.viewSpeed = dt >= 0.012 && dt < 0.15 ? viewShift(T[0].pose, pose, depth, intr) / dt : null;
+    T.push({ t, pose: pose.slice() });
+    // The photo framed a moment ago went on moving like this. The slower of before and after counts: when AR
+    // corrects its position the pose jumps for one frame, and the phone didn't.
+    const s = this.framed;
+    if (s && t - s.t >= 0.028) {
+      this.framed = null;
+      if (t - s.t < 0.15) {
+        const after = viewShift(s.pose, pose, depth, intr) / (t - s.t);
+        s.motion = s.motion == null ? after : Math.min(s.motion, after);
+      }
+    }
+  }
+
+  /**
    * No position in this frame: tracking is lost, or AR has only just started. Nothing on screen points anywhere
    * then, and after a moment the coach says so out loud (a blink of a frame or two isn't worth a word).
    */
   _noPose(t) {
     const L = this.live;
     this.prevPose = null;
+    this.trail = [];
+    this.framed = null;
+    this.viewSpeed = null;
     this.target = null;
     L.targetScreen = null;
     L.reloc = null;
@@ -1213,6 +1250,8 @@ export class CaptureSession {
       flowSpeed,
       relSharp,
       blurRisk: blurRisk(this.rotSpeed, this.linSpeed, this.depthMed || 2.5, snap.intr),
+      smear: this.smearing.px,
+      smearing: this.recording && !this.paused && !waiting && this.smearing.on && snap.t - this.smearing.t < 4,
       mean: A.mean,
       clipHi: A.clipHi,
       clipLo: A.clipLo,
@@ -1242,7 +1281,7 @@ export class CaptureSession {
       primary: res.primary,
       active: res.active,
       chips: res.chips,
-      metrics: { ...A, relSharp, flowSpeed, rotSpeed: this.rotSpeed, linSpeed: this.linSpeed, depthMed: this.depthMed },
+      metrics: { ...A, relSharp, flowSpeed, rotSpeed: this.rotSpeed, linSpeed: this.linSpeed, depthMed: this.depthMed, viewSpeed: this.viewSpeed, smear: this.smearing.px },
     });
   }
 
@@ -1259,7 +1298,10 @@ export class CaptureSession {
   _onCandidate(c, snap) {
     const A = analyzeImage(c.gray, c.w, c.h);
     const relSharp = this.sharpRef.update(A.sharp, snap.t);
-    const data = { c, snap, A, relSharp, release: () => c.image.release() };
+    // In AR mode the full-size pixels are at hand: smear shows there (the camera and practice modes only have the small copy).
+    const edge = this.sixdof && c.image.rgba ? edgeSteepness(c.image.rgba, c.image.w, c.image.h) : null;
+    const smear = edge ? { ...this.smearGauge.judge(edge, snap.motion, snap.t), edge } : null;
+    const data = { c, snap, A, relSharp, smear, release: () => c.image.release() };
     // Framed before the coordinates changed (a new part, or lined up with the earlier map): its pose
     // would be recorded in the wrong part.
     if (!this.recording || this.paused || snap.gen !== this.frameGen) {
@@ -1271,12 +1313,13 @@ export class CaptureSession {
       return;
     }
     const ok = A.mean > 20 && A.texture > 0.004 && relSharp > 0.25;
-    const decision = this.keyframer.offer({ t: snap.t, relSharp, blurRisk: snap.risk, ok, novelty: snap.novelty, data });
+    const seen = smear ? { smear: smear.px, steady: smear.steady, drop: smear.drop } : null;
+    const decision = this.keyframer.offer({ t: snap.t, relSharp, blurRisk: snap.risk, ok, novelty: snap.novelty, data, ...seen });
     if (decision) this._commit(decision.commit.data, decision.rushed);
   }
 
   _commit(data, rushed, forcedTrigger) {
-    const { c, snap, A, relSharp } = data;
+    const { c, snap, A, relSharp, smear } = data;
     this.keyframer.committed({ t: snap.t, pose: snap.pose, odo: snap.odo });
     const pos = posePosition(snap.pose); // in the coordinates shown
     // Recorded in this part's own coordinates: the map shown may be an earlier part's (recXf).
@@ -1289,7 +1332,7 @@ export class CaptureSession {
 
     const flags = [];
     if (rushed) flags.push('rushed');
-    if (relSharp < 0.5) flags.push('blurry');
+    if (smear ? smear.px >= SMEARED_PX : relSharp < 0.5) flags.push('blurry');
     if (A.mean < 45) flags.push('dark');
     if (A.clipHi > 0.1) flags.push('highlights');
     if (A.texture < 0.02) flags.push('lowtex');
@@ -1323,6 +1366,7 @@ export class CaptureSession {
         relSharp: round3(relSharp), sharp: round3(A.sharp), mean: round3(A.mean), clipHi: round3(A.clipHi),
         clipLo: round3(A.clipLo), texture: round3(A.texture), rotSpeed: round3(snap.rotSpeed),
         linSpeed: snap.linSpeed == null ? null : round3(snap.linSpeed), depthMed: round3(snap.depthMed), blurRisk: round3(snap.risk),
+        ...(smear ? { smear: Math.round(smear.px * 10) / 10, viewSpeed: snap.motion == null ? null : Math.round(snap.motion), edgeX: round3(smear.edge.x), edgeY: round3(smear.edge.y), edgeDrop: round3(smear.drop) } : {}),
       },
       flags,
       trigger,
@@ -1364,6 +1408,14 @@ export class CaptureSession {
         ov.done = true;
         this._emit('overlapDone', { part: this.partNo });
       }
+    }
+    if (smear) {
+      // Four smeared ones in a row turn the hint on, two good ones off again.
+      const S = this.smearing, going = snap.t - S.t < 4;
+      S.share = 0.7 * (going ? S.share : 0) + (smear.px >= 2.7 ? 0.3 : 0);
+      S.on = S.share >= (going && S.on ? 0.5 : 0.75);
+      S.px = smear.px;
+      S.t = snap.t;
     }
     this.frames.push(meta);
     if (cu) cu.onPhoto(snap.pose, meta.id);

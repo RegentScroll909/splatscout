@@ -1,6 +1,8 @@
 // Live coaching: turns raw capture signals into one clear instruction plus a row of status chips.
 // Rules have hysteresis so messages don't flicker, and the most important problem always wins.
 
+import { SMEARED_PX } from './motion.js';
+
 export const LIMITS = {
   relaxed: { rotWarn: 18, rotBad: 34, linWarn: 0.45, linBad: 0.75, flowWarn: 0.18, flowBad: 0.34 },
   standard: { rotWarn: 14, rotBad: 28, linWarn: 0.35, linBad: 0.6, flowWarn: 0.14, flowBad: 0.28 },
@@ -76,6 +78,15 @@ const RULES = [
     test: (s) => s.relSharp < 0.45 && s.blurRisk > 0.45 && {
       title: 'Frames are blurry',
       detail: 'Move a little slower and keep the phone steady, elbows in. You don\'t need to stop.',
+    },
+  },
+  {
+    // Measured at full size on the photos just taken (session.js). A speed limit can't tell: how much a pace smears
+    // depends on the light and on the hand.
+    id: 'smear', level: 'warn', on: 0, off: 1, voice: 'A little slower. The photos are smearing',
+    test: (s) => s.smearing && {
+      title: 'Photos are smearing: go slower',
+      detail: 'Turn more slowly and keep the phone steady, elbows in. You don\'t need to stop.',
     },
   },
   {
@@ -226,6 +237,11 @@ export class Coach {
       level: s.relSharp >= 0.75 ? 'good' : s.relSharp >= 0.55 ? 'warn' : 'bad',
       value: `${Math.round(Math.min(1, s.relSharp) * 100)}%`,
     };
+    // With the last photo's smear known, that's what it shows.
+    if (s.smear != null) {
+      chips.sharp.level = s.smear < 2.5 ? 'good' : s.smear < SMEARED_PX ? 'warn' : 'bad';
+      chips.sharp.value = s.smear < 2.5 ? 'ok' : s.smear < SMEARED_PX ? 'soft' : 'smeared';
+    }
     chips.light = {
       label: 'Light',
       level: s.mean < LIGHT.veryDark || s.clipHi > LIGHT.clipBad ? 'bad' : s.mean < LIGHT.dark || s.clipHi > LIGHT.clipWarn ? 'warn' : 'good',

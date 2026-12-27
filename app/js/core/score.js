@@ -165,7 +165,7 @@ export function analyzeCapture(frames, capture) {
   parts.push({ id: 'sharp', label: 'Sharpness', weight: 0.2, value: clamp((sharpFrac - 0.5) / 0.45, 0, 1),
     detail: `${Math.round(sharpFrac * 100)}% of photos are crisp` });
   if (blurry > 0) fixes.push({ level: blurry / n > 0.15 ? 'bad' : 'warn',
-    text: `${blurry} photo${blurry === 1 ? ' is' : 's are'} soft. Use "Remove blurry" in the gallery, then capture those areas again more slowly.` });
+    text: `${blurry} photo${blurry === 1 ? ' is' : 's are'} blurry. Capture those areas again more slowly, then delete the blurry ones with the "Blurry" button in the gallery.` });
 
   // --- Parallax ---
   let parallax;
