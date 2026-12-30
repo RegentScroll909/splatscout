@@ -7,6 +7,7 @@ import { getTemplate } from './plans.js';
 import { Bounds } from './bounds.js';
 import { mainSpace, spaceCount, framesIn, boundsIn } from './spaces.js';
 import { planPass, photoCounts } from './guide.js';
+import { sideArea } from './facing.js';
 
 /**
  * How much of each walked pass of the plan (laps, lanes, orbits) was photographed the way that pass asks: its
@@ -81,6 +82,8 @@ export function footprintArea(voxels) {
   return cols.size * voxels.size * voxels.size;
 }
 
+const SIDE_AREA = 0.5; // m² photographed from the side only that are worth a warning (a cabinet door)
+
 const GRADES = [
   [88, 'A', 'Ready to train'],
   [74, 'B', 'Good, small fixes would help'],
@@ -143,6 +146,12 @@ export function analyzeCapture(frames, capture) {
         fixes.push({ level: 'warn', text: `${Math.round((weak / total) * 100)}% of the ${hint[k][0]} was photographed from one angle or fewer. ${hint[k][1]}` });
       }
     }
+  }
+  // Surfaces photographed from the side only: from in front they come out blurry and see-through.
+  const side = hasDepth && sixdof ? sideArea(voxels) : null;
+  if (side && side.area >= SIDE_AREA) {
+    const m2 = side.area < 10 ? side.area.toFixed(1) : String(Math.round(side.area));
+    fixes.push({ level: 'warn', text: `About ${m2} m² of walls and upright surfaces were only photographed from the side. From in front they can come out blurry or see-through, shiny ones most of all. Tap "Capture more" and follow the "Fill the gaps" markers: they put you in front of each one.` });
   }
   for (const band of hasDepth ? [] : BANDS) {
     const bc = sphere.bandCoverage([band.id], band.id === 'floor' || band.id === 'ceil' ? 1 : 2);

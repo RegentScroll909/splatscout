@@ -15,6 +15,7 @@ import { colmapText, transformsJson } from '../app/js/core/formats.js';
 import { ZipWriter, crc32 } from '../app/js/core/zip.js';
 import { Coach } from '../app/js/core/coach.js';
 import { analyzeCapture } from '../app/js/core/score.js';
+import { sideClusters } from '../app/js/core/facing.js';
 import { Bounds } from '../app/js/core/bounds.js';
 import { planPass, Guide } from '../app/js/core/guide.js';
 import { FloorGrid } from '../app/js/core/floorgrid.js';
@@ -835,6 +836,59 @@ test('coach: in front of a plain wall it asks for slower turns, and slipping tra
   assert.equal(c.update({ ...base, t: 1, trackState: 'limited', relSharp: 0.3, blurRisk: 0.8 }).primary.id, 'limited');
 });
 
+test('surfaces photographed only from the side: found, warned about, and the gap pass stands you in front of them', () => {
+  // The end panel of a kitchen island: 1.6 m wide, 1 m high, facing +z, on a floor. Photos from beside it only.
+  const intr = { fx: 460, fy: 460, cx: 320, cy: 240, w: 640, h: 480 }, nx = 64, ny = 48;
+  const panel = [0, 0.5, 0];
+  const shoot = (pos, look = panel) => {
+    const pose = poseLookDir(pos, v3.norm(v3.sub(look, pos)));
+    const pts = [], dimg = new Array(nx * ny).fill(0);
+    for (let j = 0; j < ny; j++) for (let i = 0; i < nx; i++) {
+      const d = transformDir(pose, [((i + 0.5) * 10 - 320) / 460, (240 - (j + 0.5) * 10) / 460, -1]);
+      let best = Infinity;
+      const toPanel = -pos[2] / d[2];
+      if (toPanel > 0 && Math.abs(pos[0] + d[0] * toPanel) < 0.8 && pos[1] + d[1] * toPanel > 0 && pos[1] + d[1] * toPanel < 1) best = toPanel;
+      const toFloor = -pos[1] / d[1];
+      if (toFloor > 0 && toFloor < Math.min(best, 5)) best = toFloor;
+      if (best === Infinity) continue;
+      dimg[j * nx + i] = Math.round(best * 1000);
+      pts.push(pos[0] + d[0] * best, pos[1] + d[1] * best, pos[2] + d[2] * best);
+    }
+    return { pose: Array.from(pose), intr, pts: new Float32Array(pts), dimg, dnx: nx, dny: ny, space: 100, segment: 1, tracking: '6dof', tracked: true, m: { relSharp: 0.9 }, flags: [], trigger: 'trans', baseline: 0.2 };
+  };
+  const slanted = [];
+  for (const side of [-1, 1]) for (const a of [62, 66, 70, 74, 78]) for (const y of [0.9, 1.4, 1.7]) slanted.push(shoot([side * 2 * Math.sin(a * DEG), y, 2 * Math.cos(a * DEG)]));
+  const bounds = { poly: [[-3, -3], [3, -3], [3, 3], [-3, 3]], floorY: 0, margin: 0.35, skips: [], segment: 1, space: 100 };
+  const capture = { template: 'room', tracking: '6dof', segments: 1, bounds, boundsBySpace: { 100: bounds }, stats: { gaps: 0 } };
+  const grade = (frames) => analyzeCapture(frames.map((f, i) => ({ ...f, seq: i + 1 })), capture);
+  const told = (r) => r.fixes.find((f) => /only photographed from the side/.test(f.text));
+  const r = grade(slanted);
+  const on = [...r.voxels.vox.values()].filter((v) => VoxelMap.isSolid(v) && Math.abs(v.sz / v.n) < 0.05 && v.sy / v.n > 0.3 && v.sy / v.n < 0.8);
+  const done = on.filter((v) => VoxelMap.quality(v) === 3).length;
+  assert.ok(on.length > 10 && done > 0.8 * on.length, `the coverage map alone calls it done (${done} of ${on.length})`);
+  assert.ok(told(r) && told(r).level === 'warn', 'the grade warns');
+  const [c, ...more] = sideClusters(r.voxels);
+  assert.ok(c && !more.length, 'one patch, not the floor');
+  assert.ok(c.face[2] > 0.98 && v3.dist(c.center, panel) < 0.35, `the panel, facing the phone (${c.face} at ${c.center})`);
+  // The gap pass: stand in front of it, and it isn't over while that's still to do.
+  const tpl = getTemplate('room'), g = new Guide({ template: tpl, bounds: r.bounds, voxels: r.voxels });
+  g.setPass(tpl.passes.find((p) => p.guide.kind === 'gaps'), [1.8, 1.4, 0.9]);
+  r.voxels.weakClusters = () => []; // nothing else to do
+  const st = g.update({ pos: [1.8, 1.4, 0.9], fwd: [-1, 0, 0], t: 1 });
+  assert.ok(st.next && !st.complete, 'still something to do');
+  assert.ok(-v3.dot(st.next.aim, [0, 0, 1]) > Math.cos(46 * DEG), 'facing it');
+  assert.match(st.instruction.detail, /only photographed from the side.*Stand in front of it/);
+  // Photographed from there, and from wherever it says next: no warning and no marker after a photo or three.
+  const front = [shoot(st.next.pos, st.next.target)];
+  let after = grade([...slanted, ...front]);
+  for (; sideClusters(after.voxels).length && front.length < 3; after = grade([...slanted, ...front])) {
+    const p = sideClusters(after.voxels)[0];
+    front.push(shoot([p.center[0] + p.face[0] * 1.5, 1.4, p.center[2] + p.face[2] * 1.5], p.center));
+  }
+  assert.ok(!told(after), 'the warning goes');
+  assert.equal(sideClusters(after.voxels).length, 0);
+});
+
 test('score: well-covered posed capture grades well', () => {
   const frames = [];
   const intr = { fx: 900, fy: 900, cx: 640, cy: 360, w: 1280, h: 720 };
@@ -1067,6 +1121,45 @@ test('station crop keeps the big background splats and can be changed or undone 
   cropPly([scene, outside], scene, { ...area, poly: [[0, 0], [6, 0], [6, 3], [0, 3]] }, 0.5, { outside });
   assert.deepEqual(ids(scene), [0, 1, 2, 4]);
 });
+
+const { clearSpecks } = await import('../station/lib/specks.mjs');
+await (async () => {
+  // Forty photos from a line at x = 0, all of a wall 4 m away at x = 4 (a point every 5 cm). In between: air.
+  const dir = mkdtempSync(join(tmpdir(), 'ssp-')), n = 40;
+  const cams = Array.from({ length: n }, (_, i) => [0, 1.5, i * 0.05]);
+  const wall = [];
+  for (let y = 0.5; y < 2.5; y += 0.05) for (let z = 0; z < 2; z += 0.05) wall.push([4, y, z]);
+  writeFileSync(join(dir, 'cameras.txt'), '1 PINHOLE 640 480 500 500 320 240\n');
+  writeFileSync(join(dir, 'images.txt'), cams.map((c, i) => `${i + 1} 1 0 0 0 ${c.map((v) => -v).join(' ')} 1 ${i}.jpg\n\n`).join(''));
+  writeFileSync(join(dir, 'points3D.txt'), wall.map((p, i) => `${i + 1} ${p.join(' ')} 9 9 9 0.5 ${cams.map((_, k) => `${k + 1} ${i}`).join(' ')}\n`).join(''));
+  // x, y, z, opacity, light, sizes; the id rides in f_rest_0.
+  const sheet = [0.3, 0.05, 0.0001];
+  const splats = [
+    [2, 1.5, 1, 0.05, 0, sheet], // 0: a black sheet in mid-air
+    [2.5, 1.4, 1, 0.1, 0.1, [0.03, 0.004, 0.003]], // 1: a dark thread
+    [2, 1.5, 1, 0.9, 0, sheet], // 2: solid: something real
+    [2, 1.5, 1, 0.05, 0.8, sheet], // 3: light
+    [2, 1.5, 1, 0.05, 0, [0.3, 0.2, 0.15]], // 4: a soft blob, not a sheet
+    [3.99, 1.52, 1.02, 0.05, 0, sheet], // 5: on the wall
+    [-3, 1.5, 1, 0.05, 0, sheet], // 6: where no photo looked
+  ];
+  const props = ['x', 'y', 'z', 'f_dc_0', 'f_dc_1', 'f_dc_2', 'f_rest_0', 'opacity', 'scale_0', 'scale_1', 'scale_2'], S = props.length * 4;
+  const body = Buffer.alloc(splats.length * S);
+  splats.forEach(([x, y, z, a, l, s], i) => [x, y, z, ...Array(3).fill((l - 0.5) / 0.2820948), i, Math.log(a / (1 - a)), ...s.map(Math.log)].forEach((v, k) => body.writeFloatLE(v, i * S + k * 4)));
+  const scene = join(dir, 'scene.ply'), specks = join(dir, 'scene.specks.ply');
+  writeFileSync(scene, Buffer.concat([Buffer.from(`ply\nformat binary_little_endian 1.0\nelement vertex ${splats.length}\n${props.map((p) => `property float ${p}\n`).join('')}end_header\n`, 'latin1'), body]));
+  const ids = (f) => {
+    const b = readFileSync(f), at = b.toString('latin1').indexOf('end_header\n') + 11;
+    return Array.from({ length: (b.length - at) / S }, (_, i) => b.readFloatLE(at + i * S + 24)).sort();
+  };
+  assert.deepEqual(await clearSpecks(scene, specks, dir), { kept: 5, removed: 2 });
+  assert.deepEqual([ids(scene), ids(specks)], [[2, 3, 4, 5, 6], [0, 1]], 'only what is faint, black, thin and in empty air');
+  assert.deepEqual(await clearSpecks(scene, specks, dir), { kept: 5, removed: 2 }, 'the same again');
+  assert.deepEqual(cropPly([scene, specks], scene, null), { kept: 7, removed: 0 });
+  assert.deepEqual(ids(scene), [0, 1, 2, 3, 4, 5, 6], 'all of it back');
+  passed++;
+  console.log('  ok dark specks: faint black sheets and threads in air the photos see through, cleared into a file beside the splat and put back');
+})();
 
 // ---- walk mode: a made-up splat of two rooms joined by a doorway, in the AR frame (phone at y≈0).
 // Floor at y = -1.4 over x 0–6, z 0–4 with a shiny hole in it; textured walls at z = 0, x = 0 and

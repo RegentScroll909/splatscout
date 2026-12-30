@@ -12,6 +12,7 @@ import { DEG, v3, clamp, angleBetween, poseForward, posePosition } from './math.
 import { VoxelMap } from './coverage.js';
 import { FloorGrid } from './floorgrid.js';
 import { voxelNormal } from './align.js';
+import { sideClusters } from './facing.js';
 import { heightOff } from './plans.js';
 
 const SPACING = 0.4; // m between path stations
@@ -33,6 +34,8 @@ const AT_GAP = 0.6; // m: standing on a gap marker (the session takes its photo 
 const GAP_AIM = 22; // degrees: aimed closely enough at it for that photo
 const GAP_TIMEOUT = 25; // s on one gap target before trying another
 const GAPS_DONE = 0.93; // surface coverage at which the gap pass counts as done
+const SQUARE_ON = Math.cos(45 * DEG); // a surface photographed only from the side: how squarely to face it now
+const ALL_ROUND = Array.from({ length: 12 }, (_, i) => i * 30);
 const LONG_WALL = 2.5; // m of flat wall around a spot: seen head-on from close up, that's a plain view
 
 export const passHeight = (pass) => HEIGHT[pass && pass.height] || HEIGHT.chest;
@@ -562,7 +565,7 @@ export class Guide {
     // Keep the current target until it's photographed, gone, or clearly not working out.
     if (this.gap) {
       const g = this.gap;
-      const c = this.voxels.weakClusters(0.8, 3).find((x) => x.key === g.key);
+      const c = (g.face ? sideClusters(this.voxels) : this.voxels.weakClusters(0.8, 3)).find((x) => x.key === g.key);
       const fixed = !c || c.deficit <= g.deficit0 * 0.45 || (g.hits || 0) >= 1;
       if (fixed) {
         // Photographed twice as a target and still short of angles: it won't get better, let it be.
@@ -601,7 +604,8 @@ export class Guide {
     }
     // The last few percent take as long again as the rest: call it done here (the targets stay up
     // for anyone who wants to carry on).
-    const complete = vs.solid > 50 && vs.coverage >= GAPS_DONE;
+    // But not while a surface was only photographed from the side: the coverage can't see that.
+    const complete = vs.solid > 50 && vs.coverage >= GAPS_DONE && !g.face;
     const distTo = dist2D(g.pos, pos);
     const offAim = angleBetween(fwd, g.aim) / DEG;
     const at = distTo <= AT_GAP;
@@ -609,7 +613,9 @@ export class Guide {
     else if (this.aiming ? offAim < 15 : offAim > 25) this.aiming = !this.aiming;
     const phase = !at ? 'walk' : this.aiming ? 'aim' : 'hold';
     const instruction = phase === 'walk'
-      ? { title: 'Next spot: walk to the marker', detail: `Stand on the ring on the floor (${distTo.toFixed(1)} m), then aim where the arrow shows.` }
+      ? { title: 'Next spot: walk to the marker', detail: g.face
+        ? `This surface was only photographed from the side, so it can come out see-through. Stand in front of it (${distTo.toFixed(1)} m).`
+        : `Stand on the ring on the floor (${distTo.toFixed(1)} m), then aim where the arrow shows.` }
       : phase === 'aim'
         ? { title: 'Aim at the ring', detail: 'Turn slowly to point the phone at the red area inside the ring.' }
         : { title: 'Hold steady', detail: 'Taking a photo of this spot.' };
@@ -658,22 +664,25 @@ export class Guide {
     const fh = horiz(fwd);
     const reach = this.template.viewDist || 1.6;
     let best = null;
-    for (const c of this.voxels.weakClusters(0.8, 3)) {
+    // Surfaces photographed only from the side need a photo facing them; the rest, an angle they don't have yet.
+    for (const c of [...sideClusters(this.voxels), ...this.voxels.weakClusters(0.8, 3)]) {
       const until = this.skipped.get(c.key);
       if (until && t < until) continue;
       if (this.skippedNear.some((p) => v3.dist(p, c.center) < 0.9)) continue;
       if (!(b && b.poly) && v3.dist(c.center, pos) > this.template.maxObsDist) continue;
       // On a long flat wall: look at it at an angle, so a corner, the floor or what's along it is in
       // view too (head-on from close up, a plain wall fills the view and AR tracking slips).
-      const wall = this._longWall(c.center);
+      const wall = c.face ? null : this._longWall(c.center);
+      const front = c.face ? Math.atan2(c.face[2], c.face[0]) / DEG : 0;
       for (const r of [reach * 0.75, reach, reach * 1.4]) {
-        for (let az = 0; az < 360; az += 30) {
+        for (const az of c.face ? [front, front - 15, front + 15, front - 30, front + 30] : ALL_ROUND) {
           const cam = [c.center[0] + Math.cos(az * DEG) * r, eye, c.center[2] + Math.sin(az * DEG) * r];
           const aim = v3.norm(v3.sub(c.center, cam));
           if (Math.abs(aim[1]) > Math.sin(60 * DEG)) continue; // steeper than that is hard to hold
           let novelty = 90;
           for (const d of c.dirs) novelty = Math.min(novelty, angleBetween(v3.scale(aim, -1), d) / DEG);
           if (novelty < 22) continue;
+          if (c.face && -v3.dot(aim, c.face) < SQUARE_ON) continue;
           if (b && !b.standable(cam[0], cam[2], 0.4)) continue;
           // Behind a wall, in furniture, or out of reach.
           if (this.grid && !this.grid.standable(cam[0], cam[2])) continue;
@@ -691,7 +700,7 @@ export class Guide {
           const ahead = !this.sweep || walk < 0.5 ? 1 : (1 + ((cam[0] - pos[0]) * this.sweep[0] + (cam[2] - pos[2]) * this.sweep[1]) / walk) / 2;
           const score = (c.count * Math.min(1, novelty / 45) * (0.3 + 0.7 * ahead) * (wall ? wallAngleFactor(aim, wall) : 1)) / cost;
           if (!best || score > best.score) {
-            best = { score, pos: cam, aim, target: c.center, key: c.key, deficit0: c.deficit, t0: t, kind: 'gap' };
+            best = { score, pos: cam, aim, target: c.center, key: c.key, face: c.face || null, deficit0: c.deficit, t0: t, kind: 'gap' };
           }
         }
       }

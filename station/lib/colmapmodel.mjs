@@ -169,11 +169,11 @@ async function readImagesBin(file) {
   return out;
 }
 
-async function readPointsBin(file) {
+async function readPointsBin(file, tracks) {
   const r = new Reader(file);
   try {
     const n = r.u64();
-    const xyz = new Float32Array(n * 3), rgb = new Uint8Array(n * 3), err = new Float32Array(n), track = new Uint32Array(n);
+    const xyz = new Float32Array(n * 3), rgb = new Uint8Array(n * 3), err = new Float32Array(n), track = new Uint32Array(n), seenBy = [];
     for (let k = 0; k < n; k++) {
       r.skip(8); // its id
       xyz[k * 3] = r.f64();
@@ -185,10 +185,15 @@ async function readPointsBin(file) {
       err[k] = r.f64();
       const L = r.u64();
       track[k] = L;
-      r.skip(L * 8); // which photos saw it: image id and 2-D point index (uint32 each)
+      // Which photos saw it: image id and 2-D point index (uint32 each).
+      if (!tracks) r.skip(L * 8);
+      else for (let j = 0; j < L; j++) {
+        seenBy.push(r.u32());
+        r.skip(4);
+      }
       if (k % 100000 === 99999) await tick();
     }
-    return { n, xyz, rgb, err, track };
+    return { n, xyz, rgb, err, track, ...(tracks ? { seenBy } : {}) };
   } finally {
     r.close();
   }
@@ -225,8 +230,8 @@ function readImagesTxt(file) {
   return out;
 }
 
-function readPointsTxt(file) {
-  const X = [], C = [], E = [], T = [];
+function readPointsTxt(file, tracks) {
+  const X = [], C = [], E = [], T = [], seenBy = [];
   eachLine(file, (l) => {
     if (l.startsWith('#')) return;
     const p = l.trim().split(/\s+/);
@@ -235,8 +240,9 @@ function readPointsTxt(file) {
     C.push(+p[4], +p[5], +p[6]);
     E.push(+p[7]);
     T.push((p.length - 8) >> 1);
+    if (tracks) for (let j = 8; j + 1 < p.length; j += 2) seenBy.push(+p[j]);
   });
-  return { n: E.length, xyz: Float32Array.from(X), rgb: Uint8Array.from(C), err: Float32Array.from(E), track: Uint32Array.from(T) };
+  return { n: E.length, xyz: Float32Array.from(X), rgb: Uint8Array.from(C), err: Float32Array.from(E), track: Uint32Array.from(T), ...(tracks ? { seenBy } : {}) };
 }
 
 // ------------------------------------------------------------------------------------ a whole model
@@ -245,10 +251,11 @@ export const isModel = (dir) => !!dir && ['images.bin', 'images.txt'].some((f) =
 /**
  * Read a COLMAP model folder (binary when it has images.bin, else text).
  * @param {string} dir
- * @param {{points?: boolean}} [o] points: false skips points3D (only the photos are wanted)
+ * @param {{points?: boolean, tracks?: boolean}} [o] points: false skips points3D (only the photos are wanted);
+ *   tracks: also which photos saw each point (points.seenBy: image ids, points.track of them for each point in turn)
  * @returns {Promise<{dir, format, cameras: Map, images: object[], points: object|null}>} images sorted by name
  */
-export async function readModel(dir, { points = true } = {}) {
+export async function readModel(dir, { points = true, tracks = false } = {}) {
   const bin = existsSync(join(dir, 'images.bin'));
   const f = (name) => join(dir, `${name}.${bin ? 'bin' : 'txt'}`);
   if (!existsSync(f('images'))) throw new Error(`No COLMAP model in ${dir}`);
@@ -256,7 +263,7 @@ export async function readModel(dir, { points = true } = {}) {
   const images = bin ? await readImagesBin(f('images')) : readImagesTxt(f('images'));
   images.sort((a, b) => (a.name < b.name ? -1 : a.name > b.name ? 1 : 0));
   let pts = null;
-  if (points && existsSync(f('points3D'))) pts = bin ? await readPointsBin(f('points3D')) : readPointsTxt(f('points3D'));
+  if (points && existsSync(f('points3D'))) pts = bin ? await readPointsBin(f('points3D'), tracks) : readPointsTxt(f('points3D'), tracks);
   return { dir, format: bin ? 'bin' : 'txt', cameras, images, points: pts };
 }
 

@@ -133,7 +133,7 @@ function viewpointsDiffer(a, b) {
 
 // ---------------------------------------------------------------------------------------------
 
-const MAX_DIRS = 6;
+const MAX_DIRS = 16; // enough that a photo facing the surface is never left out after a row of slanted ones (facing.js)
 const DIR_SEP_COS = Math.cos(15 * DEG); // observation directions closer than 15° count as the same angle
 
 /**
@@ -587,13 +587,16 @@ export class VoxelMap {
     return best;
   }
 
-  /** Flat arrays for rendering: surface positions (xyz) and quality per solid voxel (4 = outside the scan area). */
-  renderArrays() {
+  /**
+   * Flat arrays for rendering: surface positions (xyz) and quality per solid voxel (4 = outside the scan area).
+   * @param {(v: object) => number} [quality] how well a voxel is covered, 0 to 3
+   */
+  renderArrays(quality = VoxelMap.quality) {
     const pos = [], qual = [];
     for (const v of this.vox.values()) {
       if (!VoxelMap.isSolid(v)) continue;
       pos.push(v.sx / v.n, v.sy / v.n, v.sz / v.n);
-      qual.push(this.inBounds(v) ? VoxelMap.quality(v) : 4);
+      qual.push(this.inBounds(v) ? quality(v) : 4);
     }
     return { pos: new Float32Array(pos), qual: new Uint8Array(qual) };
   }
