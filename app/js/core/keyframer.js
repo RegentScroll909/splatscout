@@ -150,6 +150,8 @@ export class Keyframer {
 
   /** Mark a keyframe as captured at state s. */
   committed(s) {
+    // A manual shutter press bypasses _take(). Retire any earlier automatic candidate.
+    this.cancel();
     this.last = {
       t: s.t,
       fwd: poseForward(s.pose),

@@ -17,7 +17,7 @@ import { killTree, capture } from './lib/run.mjs';
 import { PhoneImporter } from './lib/adb.mjs';
 import { readZipText } from './lib/zipread.mjs';
 import { walkInputs, walkMapFor } from './lib/walkmap.mjs';
-import { cropPly, topDown, CROP_MARGIN } from './lib/crop.mjs';
+import { cropPly, cropSources, topDown, CROP_MARGIN } from './lib/crop.mjs';
 import * as crowd from './lib/crowd.mjs';
 import { handleClub, isLocal, buildings as asuBuildings } from './lib/clubapi.mjs';
 import { campusData, saveFloors, saveSize, setSince, publishSummary, savePublished, loadPublished } from './lib/campus.mjs';
@@ -121,13 +121,13 @@ function newJob(file, opts = {}) {
 }
 
 /**
- * What a splat's walk map is built from (walkmap.mjs): its job's photos and scan area while the job is there, else
- * its start view. `up`: the viewer's up when it's been flipped (none: the start view's).
+ * A walk map uses the training cameras, the saved path beside the splat, or the start view.
+ * `up` is the viewer's up when it's been flipped.
  */
-function walkInputsOf({ job = null, info = null, up = null }) {
+function walkInputsOf({ job = null, info = null, up = null, folder = null }) {
   const mode = (info && info.colmap && info.colmap.mode) || (job && job.colmap && job.colmap.mode) || null;
   const pano = !!((info && info.pano) || (job && job.pano));
-  return walkInputs({ jobDir: job && job.dir, mode, view: info && info.view, up, pano, areas: info && info.crop && info.crop.areas });
+  return walkInputs({ jobDir: job && job.dir, folder, mode, view: info && info.view, up, pano, areas: info && info.crop && info.crop.areas });
 }
 
 /** Keep a job's capture in the scan archive (archive.mjs), saying where; a failure is said too, and nothing stops. */
@@ -444,13 +444,8 @@ function cropState(folder) {
   try {
     info = JSON.parse(readFileSync(join(folder, 'info.json'), 'utf8'));
   } catch {}
-  const scene = join(folder, 'scene.ply'), outside = join(folder, 'scene.outside.ply');
   const c = info.crop || null;
-  // Everything the splat had: the scene plus what a crop removed (kept beside it, or still in the job).
-  let sources = [scene];
-  if (existsSync(outside)) sources.push(outside);
-  else if (c && !c.off && c.uncropped && existsSync(c.uncropped)) sources = [c.uncropped];
-  const whole = sources.length > 1 || sources[0] !== scene || !c || !!c.off;
+  const { sources, whole } = cropSources(folder, c);
   // The capture's own outline(s): from its job (merged captures: every phone's, in splat coordinates).
   let original = [];
   const job = jobs.find((j) => j.id === info.jobId);
@@ -735,7 +730,7 @@ const server = createServer(async (req, res) => {
         // photos say which splats the copy keeps, when the splat has no cameras kept beside it (publish.mjs photoSpots).
         let walk = null, cams = null;
         try {
-          const inputs = walkInputsOf({ job: jobs.find((j) => j.id === info.jobId) || null, info });
+          const inputs = walkInputsOf({ job: jobs.find((j) => j.id === info.jobId) || null, info, folder });
           cams = inputs.cams;
           walk = await walkMapFor(file, inputs);
         } catch (e) {
@@ -811,7 +806,7 @@ const server = createServer(async (req, res) => {
         job = info && jobs.find((j) => j.id === info.jobId);
       }
       if (!file || !/\.ply$/i.test(file) || !existsSync(file)) return sendJson(res, { error: 'Splat not found' }, 404);
-      const inputs = walkInputsOf({ job, info, up: up.length === 3 && up.every(Number.isFinite) ? up : null });
+      const inputs = walkInputsOf({ job, info, folder: info && dirname(file), up: up.length === 3 && up.every(Number.isFinite) ? up : null });
       try {
         return sendJson(res, await walkMapFor(file, inputs));
       } catch (e) {

@@ -159,7 +159,8 @@ export async function exportFiles(capture, frames, { includePoses = true, select
     const vm = analysis.voxels, b = Bounds.from(mainBounds);
     const pts = mergePoints(mf, 0.03, (x, y, z) => vm.isSolidAt(x, y, z) && (!b || b.contains(x, y, z)));
     const hasPts = pts.xyz.length > 0;
-    add('poses/transforms.json', transformsJson(mf.map((f) => ({ name: `images/${f.name}`, pose: f.pose, intr: f.intr, segment: f.segment })), hasPts ? 'points.ply' : null), 'application/json');
+    // Paths in transforms.json are relative to poses/ while the manifest is at the archive root.
+    add('poses/transforms.json', transformsJson(mf.map((f) => ({ name: `../images/${f.name}`, pose: f.pose, intr: f.intr, segment: f.segment })), hasPts ? 'points.ply' : null), 'application/json');
     const n = parts.length;
     const header = (p) => (n > 1 ? `# SplatScout part ${p.part} of ${n} (segment${p.segments.length > 1 ? 's' : ''} ${p.segments.join(', ')})${p.main ? ': the main part, which sets the coordinates' : ': in its own AR coordinates (tracking was lost before it); poses/colmap/sparse/0 is the main part'}\n` : '');
     const col = colmapText(mf.map((f) => ({ name: f.name, pose: f.pose, intr: f.intr })), hasPts ? pts : null);

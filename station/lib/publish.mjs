@@ -19,7 +19,7 @@ import { join, relative } from 'node:path';
 import { execFile } from 'node:child_process';
 import { splatLod } from './splatlod.mjs';
 import { plyVertexCount } from './trainer.mjs';
-import { CAMERAS_FILE } from './placement.mjs';
+import { keptCameras } from './colmapmodel.mjs';
 
 export const FULL_MAX = 2_600_000; // splats in the published copy (≈ 42 MB)
 export const LIGHT_MAX = 800_000; // splats in the copy phones load first (≈ 13 MB)
@@ -88,14 +88,8 @@ export function estimate(ply) {
  * biggest splats, as copies did before.
  */
 export function photoSpots(folder, cams = null) {
-  try {
-    const c = JSON.parse(readFileSync(join(folder, CAMERAS_FILE), 'utf8'));
-    if (Array.isArray(c.cams) && c.cams.length) {
-      const R = Array.isArray(c.rot) && c.rot.length === 9 ? c.rot : [1, 0, 0, 0, 1, 0, 0, 0, 1];
-      // levelled = R · splat, so splat = Rᵀ · levelled
-      return c.cams.map(([x, y, z]) => [R[0] * x + R[3] * y + R[6] * z, R[1] * x + R[4] * y + R[7] * z, R[2] * x + R[5] * y + R[8] * z]);
-    }
-  } catch {}
+  const kept = keptCameras(folder);
+  if (kept.length) return kept.map((c) => c.C);
   // walkInputs stands in the start view for the photos when it has none: that's one spot, not where they were.
   return (cams || []).filter((c) => c && c.name !== 'start' && Array.isArray(c.C)).map((c) => c.C.slice(0, 3));
 }

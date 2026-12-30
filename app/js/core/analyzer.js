@@ -173,7 +173,7 @@ export class FlowTracker {
     this.prev = null;
   }
 
-  /** @returns {null | {tx, ty, rot, scale, resid, n, vectors}} motion in pixels of this image scale. */
+  /** @returns {null | {tx, ty, rot, scale, resid, n, vectors}} motion in pixels, or null without enough reliable matches. */
   update(gray, w, h) {
     const prev = this.prev;
     const same = prev && this.pw === w && this.ph === h;
@@ -192,7 +192,7 @@ export class FlowTracker {
     const R = 4;
     const vectors = [];
     const marginX = B + R + Math.abs(gx) + 1, marginY = B + R + Math.abs(gy) + 1;
-    if (w - 2 * marginX < BX || h - 2 * marginY < BY) return { tx: gx, ty: gy, rot: 0, scale: 1, resid: 0, n: 0, vectors };
+    if (w - 2 * marginX < BX || h - 2 * marginY < BY) return null;
     for (let by = 0; by < BY; by++) {
       for (let bx = 0; bx < BX; bx++) {
         const cx = Math.round(marginX + ((bx + 0.5) / BX) * (w - 2 * marginX));
@@ -201,9 +201,8 @@ export class FlowTracker {
         if (v) vectors.push(v);
       }
     }
-    if (vectors.length < 5) {
-      return { tx: gx, ty: gy, rot: 0, scale: 1, resid: 0, n: vectors.length, vectors };
-    }
+    // The coarse shift is only a search hint. On a blank wall it can jump by a whole search radius.
+    if (vectors.length < 5) return null;
 
     // 3) Similarity fit, centred coordinates.
     const ox = w / 2, oy = h / 2;
@@ -241,9 +240,10 @@ function coarseShift(prev, cur, w, h, R) {
           const d = cur[rc + x] - prev[rp + x] - off;
           s += d < 0 ? -d : d;
         }
-        if (s >= best) break;
+        if (s > best) break;
       }
-      if (s < best) {
+      // Repeating patterns can match perfectly at several offsets. Prefer the shortest shift.
+      if (s < best || (s === best && dx * dx + dy * dy < bdx * bdx + bdy * bdy)) {
         best = s;
         bdx = dx;
         bdy = dy;
@@ -268,9 +268,16 @@ function matchBlock(prev, cur, w, h, cx, cy, B, gx, gy, R) {
   const std = Math.sqrt(Math.max(0, q / N - m * m));
   if (std < 5) return null; // textureless block: unreliable
 
+  // Estimate the brightness difference from the same subsample in both blocks.
+  let refMean = 0;
+  for (let y = cy - B; y < cy + B; y += 2) {
+    for (let x = cx - B; x < cx + B; x += 2) refMean += prev[y * w + x];
+  }
+  refMean /= N / 4;
+
   const S = 2 * R + 1;
   const sad = new Float64Array(S * S);
-  let best = Infinity, bi = -1, total = 0;
+  let best = Infinity, bestDist = Infinity, bi = -1, total = 0;
   for (let j = 0; j < S; j++) {
     const dy = gy + j - R;
     for (let i = 0; i < S; i++) {
@@ -281,7 +288,7 @@ function matchBlock(prev, cur, w, h, cx, cy, B, gx, gy, R) {
         for (let x = cx - B; x < cx + B; x += 2) mc += cur[r + x];
       }
       mc /= N / 4;
-      const off = mc - m;
+      const off = mc - refMean;
       let s = 0;
       for (let y = cy - B; y < cy + B; y++) {
         const rp = y * w, rc = (y + dy) * w + dx;
@@ -292,8 +299,11 @@ function matchBlock(prev, cur, w, h, cx, cy, B, gx, gy, R) {
       }
       sad[j * S + i] = s;
       total += s;
-      if (s < best) {
+      // Break local ties in favour of the coarse estimate.
+      const dist = (i - R) ** 2 + (j - R) ** 2;
+      if (s < best || (s === best && dist < bestDist)) {
         best = s;
+        bestDist = dist;
         bi = j * S + i;
       }
     }
@@ -302,6 +312,7 @@ function matchBlock(prev, cur, w, h, cx, cy, B, gx, gy, R) {
   if (avg <= 0 || (avg - best) / avg < 0.2) return null; // ambiguous match
   const bj = (bi / S) | 0, bii = bi % S;
   if (bii === 0 || bii === S - 1 || bj === 0 || bj === S - 1) return null; // at the search edge
+  if (best === 0) return { x: cx, y: cy, dx: gx + bii - R, dy: gy + bj - R };
   // Sub-pixel refinement with a parabola in each axis.
   const sx = parabola(sad[bj * S + bii - 1], best, sad[bj * S + bii + 1]);
   const sy = parabola(sad[(bj - 1) * S + bii], best, sad[(bj + 1) * S + bii]);

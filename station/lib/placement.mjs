@@ -10,7 +10,7 @@
 import { existsSync, readFileSync, writeFileSync, statSync, openSync, readSync, closeSync, readdirSync, rmSync } from 'node:fs';
 import { join, resolve, sep, dirname } from 'node:path';
 import { createHash } from 'node:crypto';
-import { readModel, isModel, lensOf, thinPoints, planSample, packPoints, unpackPoints } from './colmapmodel.mjs';
+import { CAMERAS_FILE, readModel, isModel, lensOf, thinPoints, planSample, packPoints, unpackPoints } from './colmapmodel.mjs';
 import { splatLod } from './splatlod.mjs';
 import { upRotation } from './walkmap.mjs';
 import { readHeader, insideAreas, CROP_MARGIN } from './crop.mjs';
@@ -23,7 +23,8 @@ export const MAX_POINTS = 60000; // per capture, for the 3D view
 export const PLAN_POINTS = 2500; // per capture, for floor plans
 export const PHONE_HEIGHT = 1.6; // m above the floor a phone is held while scanning (Schwada's AR scans: 1.55–1.71)
 const AR = /^(ar-poses|sfm-ar)$/;
-export const CAMERAS_FILE = 'scene.cameras.json', POINTS_FILE = 'scene.points.bin';
+export { CAMERAS_FILE };
+export const POINTS_FILE = 'scene.points.bin';
 
 // ------------------------------------------------------------------------------------ placements in campus.json
 const stateFile = (workDir) => join(workDir, 'campus.json');
@@ -407,7 +408,7 @@ export function libraryFolderOf(libraryDir, key) {
 // ------------------------------------------------------------------------------------ splats for the building view
 /** How many splats the building view's lighter copies keep: the capture being reviewed, and its neighbours. */
 export const LOD_SIZES = { near: 800000, far: 250000 };
-const LOD_VERSION = 2; // 2: a cropped splat's copies keep only its scan area
+const LOD_VERSION = 3; // 3: keep the highest scores up to the budget, including tied splats at the cutoff
 const lodBusy = new Map();
 
 /**

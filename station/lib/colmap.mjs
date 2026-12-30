@@ -1,35 +1,36 @@
 // Camera reconstruction with COLMAP (GPU SIFT + matching).
-//  * Posed:   SplatScout AR poses are used as the starting cameras; COLMAP only triangulates
-//             points and refines the poses (bundle adjustment). Robust for plain-walled rooms.
-//  * Unposed: full structure-from-motion with COLMAP's global mapper (fast, GPU).
+//  * A scan:  solved from its photos with COLMAP's global mapper, moved into the phone's AR coordinates, and checked
+//             against the phone's own movement (solvecheck.mjs). When too many photos end up out of place, the AR
+//             poses are tried as the starting cameras instead (posedReconstruction), and the better solve is used.
+//  * Club photos: AR poses as the starting cameras; COLMAP triangulates points, places the other photos and refines
+//             the poses (bundle adjustment).
+//  * No AR poses: COLMAP's global mapper alone.
 // Produces <out>/sparse/0 with PINHOLE cameras plus an images folder, ready for splat training.
 
 import { appendFileSync, existsSync, mkdirSync, readdirSync, readFileSync, rmSync, writeFileSync, renameSync, statSync } from 'node:fs';
 import { join } from 'node:path';
 import { run, capture } from './run.mjs';
 import { quatFromRotation } from '../../app/js/core/math.js';
+import { checkSolve, dropLookAlikes, putBack } from './solvecheck.mjs';
 
 /**
  * Where to start a viewer: the first photo's position/direction, plus the average "up" of all
  * cameras (robust world-up for both AR-posed and COLMAP-solved scenes).
  */
 export async function viewHint(colmap, modelDir, tmpDir) {
-  mkdirSync(tmpDir, { recursive: true });
-  // A text copy of the model, kept beside the job for the tools that read text (placement.mjs, walk maps).
-  await run(colmap, ['model_converter', '--input_path', modelDir, '--output_path', tmpDir, '--output_type', 'TXT']);
-  // The cameras from the model itself (binary when it is), a photo at a time. Read as one string, a big scan's
-  // images.txt failed ("Cannot create a string longer than 0x1fffffe8 characters": 575 MB for 1,397 photos) and
-  // its splat had no start view, so the viewer opened it upside down.
+  // Both the walk map and the building view read the training model directly. Convert only as a
+  // fallback for an unfamiliar binary format. A full text copy can cost hundreds of MB per job.
   const { readModel } = await import('./colmapmodel.mjs');
   let model;
   try {
     model = await readModel(modelDir, { points: false });
   } catch {
+    mkdirSync(tmpDir, { recursive: true });
+    await run(colmap, ['model_converter', '--input_path', modelDir, '--output_path', tmpDir, '--output_type', 'TXT']);
     model = await readModel(tmpDir, { points: false });
   }
-  const cams = model.images.map((im) => ({ name: im.name, C: im.C, fwd: im.fwd, up: im.up }));
+  const cams = model.images; // readModel returns them in name order.
   if (!cams.length) return null;
-  cams.sort((a, b) => (a.name < b.name ? -1 : 1));
   const up = [0, 0, 0];
   const center = [0, 0, 0];
   for (const c of cams) for (let k = 0; k < 3; k++) {
@@ -172,17 +173,36 @@ export function posePairs(frames, { temporal = 10, spatial = 25, maxAngleDeg = 7
 }
 
 /**
- * Pairs to match from AR poses. When only some photos have one (club photos from several outings, where one
- * outing's poses set the coordinates), the others are matched along their own order and against an evenly
- * thinned set of the posed ones, as if they were another capture being merged.
+ * Pairs to match from AR poses. Photos without poses still need matches for image_registrator. Match them
+ * in capture order, including over the edges of a tracking gap. For a large unposed set (e.g. another
+ * outing), also match across the two sets as if they were separate captures being merged.
  * @param {Array<{name, pose}>} frames the photos with an AR pose
  * @param {string[]} names every photo
  */
 export function posedPairs(frames, names) {
   const posed = new Set(frames.map((f) => f.name));
-  const rest = names.filter((n) => !posed.has(n));
-  if (rest.length <= names.length * 0.1) return posePairs(frames);
-  return mergePairs([{ names: frames.map((f) => f.name), frames }, { names: rest }]);
+  const order = names.slice().sort(); // numbered photos; directory order isn't guaranteed
+  const rest = order.filter((n) => !posed.has(n));
+  if (!rest.length) return posePairs(frames);
+  const pairs = new Set(rest.length <= names.length * 0.1
+    ? posePairs(frames)
+    : mergePairs([{ names: frames.map((f) => f.name), frames }, { names: rest }]));
+  const anchors = order.filter((name) => posed.has(name));
+  let before = 0;
+  for (const [i, name] of order.entries()) {
+    if (posed.has(name)) {
+      before++;
+      continue;
+    }
+    // Up to ten neighbours each way, plus the nearest four posed photos each way even in a long gap.
+    // Use mergePairs' ordering so a pair counts once whichever end first included the other.
+    const add = (other) => {
+      if (name !== other) pairs.add(name < other ? `${name} ${other}` : `${other} ${name}`);
+    };
+    order.slice(Math.max(0, i - 10), i + 11).forEach(add);
+    anchors.slice(Math.max(0, before - 4), before + 4).forEach(add);
+  }
+  return [...pairs];
 }
 
 // COLMAP's camera models by the number its database stores, and an undistorted lens (fx, fy, cx, cy) in each.
@@ -411,6 +431,12 @@ export async function matchAgreement(dbFile, modelDir, { far = 60, near = 8, min
   return { far: f(acc.far), near: f(acc.near), farPairs: acc.far[2], nearPairs: acc.near[2], part: weakest };
 }
 
+/** A missing comparison cannot confirm that a second solve fixed a split between laps. */
+const MIN_FAR_PAIRS = 30;
+export function canCompareLaps(a, minPairs = MIN_FAR_PAIRS) {
+  return Number.isFinite(a?.far) && a.near >= 0.1 && a.farPairs >= minPairs;
+}
+
 /**
  * A model whose photos taken far apart don't agree (see matchAgreement): enough such pairs, and their matches
  * shared at under 0.3 times the rate of photos taken together; or one stretch of 100 photos whose far pairs share
@@ -421,8 +447,8 @@ export async function matchAgreement(dbFile, modelDir, { far = 60, near = 8, min
  * - held together: H Wing 0.88 / 0.57, C42 0.70 / 0.60, Fancy room 0.77 / 0.73; Tezt7 and Left wing low solved
  *   from their photos instead: 1.03 / 0.99 and 1.04 / 0.93.
  */
-export function lapsApart(a, { minPairs = 30, ratio = 0.3, partPairs = 100, partRatio = 0.25 } = {}) {
-  if (!a || a.far == null || !a.near || a.near < 0.1) return false;
+export function lapsApart(a, { minPairs = MIN_FAR_PAIRS, ratio = 0.3, partPairs = 100, partRatio = 0.25 } = {}) {
+  if (!canCompareLaps(a, 1)) return false;
   if (a.farPairs >= minPairs && a.far / a.near < ratio) return true;
   return !!(a.part && a.part.farPairs >= partPairs && a.part.far / a.near < partRatio);
 }
@@ -728,7 +754,10 @@ export async function reconstruct(p) {
 
   // ---- 3. Cameras + points
   let result = null;
-  if (posed) {
+  if (posed && !posed.hold) {
+    // The phone's own path: one list of poses for each part of the scan with its own AR coordinates.
+    result = await solveScan(p, db, nImages, (segs || [posed]).map((s) => s.frames));
+  } else if (posed) {
     result = await posedReconstruction(p, db, nImages);
     if (!result) say('AR-pose reconstruction was weak; falling back to full structure-from-motion.');
     else if (result.apart) result = await solveFromPhotos(p, db, nImages, result);
@@ -773,6 +802,162 @@ const fresh = (d) => {
   return d;
 };
 
+// Enough photos where they should be to use a solve without trying the other way. Over the club's 16 scans of autumn
+// 2026, good solves from the photos had 98-100% there; one that had folded a lobby onto itself had 80%.
+export const ENOUGH = 0.95;
+
+/** Which of two checked solves to train on: the one with more photos where they should be. The first wins a tie. */
+export const betterSolve = (a, b) => (!a || (b && b.check.share > a.check.share) ? b || a : a);
+
+/**
+ * A scan's cameras, with the phone's AR poses as a witness instead of the starting point. Tracking drifts between
+ * laps, and a solve that starts from it leaves each lap as far off as it had drifted by then, looking fine on its
+ * numbers. So the cameras come from the photos alone, are moved into the phone's coordinates (metres, level floor,
+ * the scan outline) and checked there, photo by photo (checkSolve). Starting from the AR poses is still the better
+ * way where the photos don't hold together by themselves (plain walls, gaps in overlap), so that's tried too when
+ * fewer than ENOUGH of them end up where they should be.
+ * @param {Array<Array<{name, pose, t?}>>} phone the scan's AR poses, one list per part with its own coordinates
+ */
+async function solveScan(p, db, nImages, phone) {
+  const { say } = p;
+  let out = [], best = null, failed = null;
+  try {
+    const r = await dropLookAlikes(db, phone);
+    if (r && r.dropped.length) {
+      out = r.dropped;
+      say(`Left out ${out.length.toLocaleString()} of ${r.of.toLocaleString()} matched pairs of photos: by the phone's tracking, they can't have seen the same thing (look-alike spots).`);
+    }
+  } catch (e) { // (the finished solve is checked against the phone either way)
+    say(`Couldn't check the matches against the phone's tracking (${e.message.split('\n')[0]}).`);
+  }
+  try {
+    best = await judged(p, db, nImages, phone, await unposedReconstruction(p, db, nImages), 'from the photos');
+    if (best.mode === 'sfm-ar' && (best.check.slid.length || best.check.share < ENOUGH)) best = await sortedAgain(p, db, nImages, phone, best, out);
+  } catch (e) {
+    if (e.cancelled) throw e;
+    failed = e;
+    say(`Solving the cameras from the photos didn't work (${e.message.split('\n')[0]}).`);
+  }
+  if (!best || best.check.share < ENOUGH) {
+    say(`${best ? `That's fewer than the ${pct(ENOUGH)} a good solve has. ` : ''}Solving them again, this time starting from the phone's AR positions…`);
+    const posed = await posedReconstruction(p, db, nImages);
+    if (!posed && !best) throw failed;
+    if (!posed) say('That came out weak: using the solve from the photos.');
+    else {
+      const other = await judged(p, db, nImages, phone, posed, 'from the AR positions'), use = betterSolve(best, other);
+      if (best) say(`Using the solve ${use === other ? "that started from the phone's AR positions" : 'from the photos'}: more of its photos are where they should be.`);
+      best = use;
+    }
+    if (best.mode !== 'sfm' && best.check.share < 0.8) say('Many photos are still out of place, so expect blurred or doubled surfaces. More overlap between laps, and slower turns, would help.');
+  }
+  return withoutMisplaced(p, best);
+}
+
+/** A finished solve with its check (checkSolve): how many of its photos are where they should be. */
+async function judged(p, db, nImages, phone, solve, how) {
+  const { say, log } = p, where = (v) => v.map((b) => `${b.at}: ${b.dist.toFixed(1)} m, ${b.turn.toFixed(0)}°`).join('; ');
+  let check = { placed: solve.stats.images, out: 0, strays: [], breaks: [], slid: [], cut: [], size: null, share: 0 };
+  // (Outside the phone's coordinates a solve can't be checked against it, or cropped: any other solve is better.)
+  if (solve.mode === 'sfm') say("The solve from the photos couldn't be lined up with the phone's AR positions.");
+  else {
+    try {
+      check = await checkSolve(db, solve.modelDir, phone, nImages);
+    } catch (e) {
+      say(`Couldn't check the solve ${how} (${e.message.split('\n')[0]}): going by how many photos it placed.`);
+      check.share = check.placed / nImages;
+    }
+    say(`Solved ${how}: ${Math.round(check.share * nImages)} of ${nImages} photos (${Math.floor(100 * check.share + 1e-6)}%) are where their matches and the phone's movement put them.` +
+      (!check.share && check.size ? ` It came out ${check.size.toFixed(1)} times the size the phone measured, so it's folded somewhere.`
+        : check.cut.length ? ` From ${check.breaks[0].at} on, it parts from the phone's path by ${check.breaks[0].dist.toFixed(1)} m.` : ''));
+  }
+  if (log) {
+    try {
+      appendFileSync(log, `\nSolve ${how}: ${check.placed} of ${nImages} photos placed, ${check.out} out of place by their matches, ${check.strays.length} by the phone's movement (${someOf(check.strays)}), ` +
+        `${check.cut.length} cut off (${where(check.breaks) || 'no breaks'}), the phone slid at ${where(check.slid) || 'none'}, size ${check.size ? check.size.toFixed(3) : 'unknown'}: ${(100 * check.share).toFixed(1)}% in place.\n`);
+    } catch {}
+  }
+  return { ...solve, check };
+}
+
+/**
+ * The solve from the photos and the phone part ways somewhere, and checkSolve has found which of them is wrong
+ * there. Either way the matches had been sorted by a wrong guess, so they are sorted again. Where the phone slid, real
+ * ones across that moment had been ruled out: back in, they're one more check on the solve, and when it doesn't pass,
+ * the photos are solved once more. Where the solve is torn or folded, look-alikes nearer to each other than the
+ * phone's drift seemed to be had been let through: those go, and the photos are solved once more too.
+ * @param {object[]} out the matches ruled out the first time (dropLookAlikes)
+ */
+async function sortedAgain(p, db, nImages, phone, first, out) {
+  const { say } = p, { slid, share } = first.check, torn = share < ENOUGH;
+  if (slid.length) say(`Around ${slid[0].at} the phone's own tracking slid by ${slid[0].dist.toFixed(1)} m: the photos taken there fit together, so they're believed.`);
+  await putBack(db, out);
+  const r = await dropLookAlikes(db, phone, { cuts: slid.flatMap((b) => b.photos), ...(torn ? { most: 1 } : {}) });
+  const was = new Set(out.map((x) => x.pair_id)), now = new Set(r.dropped.map((x) => x.pair_id));
+  const back = out.filter((x) => !now.has(x.pair_id) && x.rows >= 40).length, gone = r.dropped.filter((x) => !was.has(x.pair_id)).length;
+  if (!torn && back) first = { ...first, check: await checkSolve(db, first.modelDir, phone, nImages) };
+  if (first.check.share >= ENOUGH || (!gone && back < 0.02 * r.strong)) return first;
+  say(`Sorted the matches again (${[back && `${back.toLocaleString()} pairs back in`, gone && `${gone.toLocaleString()} more left out`].filter(Boolean).join(', ')}). Solving the photos once more…`);
+  const again = await judged(p, db, nImages, phone, await unposedReconstruction({ ...p, into: 'sfm_again' }, db, nImages), 'from the photos again');
+  return again.check.share >= ENOUGH ? again : betterSolve(first, again);
+}
+
+/** The solve to train on, without the photos that landed in a wrong place. */
+async function withoutMisplaced(p, solve) {
+  const { colmap, work, say, token, log } = p, { check } = solve, gone = [...check.strays, ...check.cut];
+  const inPlace = solve.mode === 'sfm' ? null : +check.share.toFixed(4); // (not lined up with the phone: unknown)
+  if (!gone.length) return { ...solve, stats: { ...solve.stats, inPlace } };
+  const list = join(work, 'misplaced.txt'), kept = fresh(join(work, 'placed'));
+  writeFileSync(list, gone.join('\n') + '\n');
+  await run(colmap, ['image_deleter', '--input_path', solve.modelDir, '--output_path', kept, '--image_names_path', list], { log, token });
+  say(`Left out ${gone.length} photo${gone.length > 1 ? 's' : ''} that landed in a wrong place (${someOf(gone)}).`);
+  return { ...solve, modelDir: kept, stats: { ...(await modelStats(colmap, kept)), inPlace } };
+}
+
+const someOf = (names) => (names.length ? `${names.slice(0, 5).join(', ')}${names.length > 5 ? ', …' : ''}` : 'none');
+
+/**
+ * Move a model into the phone's AR coordinates (metres, level, the same as the scan area) by where the phone says the
+ * photos were taken. Null when they don't fit.
+ */
+async function toPhone(p, from, to) {
+  if (!p.align || p.align.length < 10) return null;
+  const ref = join(p.work, 'ar_centres.txt');
+  writeFileSync(ref, p.align.map((f) => `${f.name} ${f.pose[12]} ${f.pose[13]} ${f.pose[14]}`).join('\n') + '\n');
+  try {
+    await run(p.colmap, ['model_aligner', '--input_path', from, '--output_path', fresh(to), '--ref_images_path', ref,
+      '--ref_is_gps', '0', '--alignment_type', 'custom', '--alignment_max_error', '0.3'], { log: p.log, token: p.token });
+  } catch (e) {
+    if (e.cancelled) throw e;
+    return null;
+  }
+  return ['bin', 'txt'].some((x) => existsSync(join(to, `images.${x}`))) ? to : null;
+}
+
+/**
+ * One COLMAP run of the camera solve. On a big capture it prints nothing for minutes, so the stage note keeps counting
+ * them: a working step shouldn't look stuck.
+ * @param {(line: string) => [number, string]|null} [stageOf] the stage a line of its output says has begun
+ */
+async function longStep(p, frac, note, args, stageOf) {
+  let t0 = Date.now();
+  p.progress('mapping', frac, note);
+  const tick = setInterval(() => p.progress('mapping', frac, `${note} · ${Math.floor((Date.now() - t0) / 60000)} min`), 15000);
+  try {
+    await run(p.colmap, args, {
+      log: p.log, token: p.token,
+      onLine: (l) => {
+        const at = stageOf && stageOf(l);
+        if (!at || at[1] === note) return;
+        [frac, note] = at;
+        t0 = Date.now();
+        p.progress('mapping', frac, note);
+      },
+    });
+  } finally {
+    clearInterval(tick);
+  }
+}
+
 async function posedReconstruction(p, db, nImages) {
   const { colmap, imagesDir, work, posed, progress, say, token, log } = p;
   say(`Triangulating with ${posed.frames.length} AR camera poses…`);
@@ -792,18 +977,7 @@ async function posedReconstruction(p, db, nImages) {
   } catch (e) {
     say(`Couldn't match the AR poses to COLMAP's numbering (${e.message.split('\n')[0]}); using them as they are.`);
   }
-  // Bundle adjustment prints nothing until it's done, which takes minutes on a big capture: keep
-  // the stage note ticking so a working step doesn't look stuck.
-  const step = async (frac, note, args) => {
-    const t0 = Date.now();
-    progress('mapping', frac, note);
-    const tick = setInterval(() => progress('mapping', frac, `${note} · ${Math.floor((Date.now() - t0) / 60000)} min`), 15000);
-    try {
-      await run(colmap, args, { log, token });
-    } finally {
-      clearInterval(tick);
-    }
-  };
+  const step = (frac, note, args) => longStep(p, frac, note, args);
   try {
     await run(colmap, ['point_triangulator', '--database_path', db, '--image_path', imagesDir, '--input_path', input,
       '--output_path', tri1, '--clear_points', '1', '--refine_intrinsics', '0'], { log, token });
@@ -877,6 +1051,9 @@ async function posedReconstruction(p, db, nImages) {
     } catch (e) {
       if (e.cancelled) throw e;
     }
+    // The adjustment is free to shrink or stretch the whole model: a real scan of a lobby came out at 78% of its size.
+    // (Club photos: the first adjustment held the poses, so it hardly moves.)
+    if (!posed.hold) out = (await toPhone(p, out, join(work, 'posed_aligned'))) || out;
     const stats = await modelStats(colmap, out);
     say(`AR-pose model: ${stats.images}/${nImages} photos, ${stats.points} points, ${stats.reprojError.toFixed(2)} px error.`);
     progress('mapping', 1);
@@ -986,34 +1163,35 @@ async function solveFromPhotos(p, db, nImages, posed) {
     again = await matchAgreement(db, sfm.modelDir);
   } catch {}
   const enough = sfm.stats.images >= posed.stats.images * 0.9;
-  if (sfm.mode === 'sfm-ar' && enough && again && !lapsApart(again)) {
+  const verified = canCompareLaps(again);
+  if (sfm.mode === 'sfm-ar' && enough && verified && !lapsApart(again)) {
     say(`Using the solve from the photos: ${sfm.stats.images} of ${nImages} photos placed, ${pct(again.far)} of the far-apart matches now shared${again.part ? ` (${pct(again.part.far)} in its weakest stretch)` : ''}, lined up with the AR positions.`);
     return { ...sfm, agree: again, replaced: { mode: posed.mode, agree: a } };
   }
-  say(`Keeping the AR-pose solve: the one from the photos ${sfm.mode !== 'sfm-ar' ? "couldn't be lined up with the AR positions" : !enough ? `placed only ${sfm.stats.images} of ${nImages} photos` : 'came apart too'}. ${laps ? 'Expect some doubled surfaces in this splat; a capture with more overlap between laps (each starting where the last one did) solves better.' : `Expect some doubled surfaces in what photos ${photo(s.from)} to ${photo(s.to)} saw.`}`);
+  const reason = sfm.mode !== 'sfm-ar' ? "couldn't be lined up with the AR positions"
+    : !enough ? `placed only ${sfm.stats.images} of ${nImages} photos`
+    : !verified ? 'had too few reliable matches to verify the repair' : 'came apart too';
+  say(`Keeping the AR-pose solve because the solve from photos ${reason}. ${laps ? 'Expect some doubled surfaces. Try capturing more overlap between laps.' : `Expect some doubled surfaces in what photos ${photo(s.from)} to ${photo(s.to)} saw.`}`);
   return posed;
 }
 
 async function unposedReconstruction(p, db, nImages) {
   const { colmap, imagesDir, work, camera, progress, say, token, log } = p;
-  const sfm = join(work, 'sfm');
+  const sfm = join(work, p.into || 'sfm');
   if (existsSync(sfm)) rmSync(sfm, { recursive: true, force: true });
   mkdirSync(sfm, { recursive: true });
   say('Solving camera positions (COLMAP global mapper)…');
-  progress('mapping', 0.05, 'structure-from-motion');
   // Views cut from 360 frames have an exact lens and a known turn between them: keep both fixed.
   const fixed = p.rig ? ['--GlobalMapper.refine_sensor_from_rig', '0', '--GlobalMapper.ba_refine_focal_length', '0',
     '--GlobalMapper.ba_refine_extra_params', '0'] : [];
-  await run(colmap, ['global_mapper', '--database_path', db, '--image_path', imagesDir, '--output_path', sfm, ...fixed], {
-    log, token,
-    onLine: (l) => {
-      if (/rotation averaging/i.test(l)) progress('mapping', 0.25, 'rotation averaging');
-      else if (/track/i.test(l) && /establish/i.test(l)) progress('mapping', 0.4, 'building tracks');
-      else if (/global positioning/i.test(l)) progress('mapping', 0.55, 'global positioning');
-      else if (/bundle adjustment/i.test(l)) progress('mapping', 0.75, 'bundle adjustment');
-      else if (/retriangulat/i.test(l)) progress('mapping', 0.9, 'retriangulation');
-    },
-  });
+  // A scan's 8,000 features a photo make far more tracks than placing the cameras takes. With the longest 500 or so of
+  // each photo, a 555-photo scan was solved in 4 min instead of 7, to the same fit (0.67 px); every match still counts
+  // when the points are triangulated again at the end.
+  const quick = p.posed && !p.posed.hold ? ['--GlobalMapper.track_required_tracks_per_view', '500'] : [];
+  const stages = [[/rotation averaging/i, 0.25, 'rotation averaging'], [/track establishment/i, 0.4, 'building tracks'],
+    [/global positioning/i, 0.55, 'global positioning'], [/bundle adjustment/i, 0.75, 'bundle adjustment'], [/retriangulat/i, 0.9, 'retriangulation']];
+  await longStep(p, 0.05, 'structure-from-motion', ['global_mapper', '--database_path', db, '--image_path', imagesDir, '--output_path', sfm, ...fixed, ...quick],
+    (l) => { const at = stages.find(([re]) => re.test(l)); return at ? at.slice(1) : null; });
   const best = await largestModel(colmap, sfm);
   if (!best || best.stats.images < 10) {
     throw new Error('COLMAP could not reconstruct this capture. Check for blur, blank walls, or gaps in overlap.');
@@ -1021,7 +1199,7 @@ async function unposedReconstruction(p, db, nImages) {
   if (best.stats.images < nImages * 0.8) {
     say(`Warning: only ${best.stats.images} of ${nImages} photos were placed. The capture probably has a gap in overlap.`);
   }
-  const aligned = join(work, 'sfm_aligned');
+  const aligned = `${sfm}_aligned`;
   if (existsSync(aligned)) rmSync(aligned, { recursive: true, force: true });
   mkdirSync(aligned, { recursive: true });
   let modelDir = best.path;
@@ -1029,19 +1207,11 @@ async function unposedReconstruction(p, db, nImages) {
   // With phone AR poses: move the model into the AR frame (metric scale, gravity up, same
   // coordinates as the scan area). Otherwise level it (Manhattan world) so viewers start upright.
   if (p.align && p.align.length >= 10) {
-    try {
-      progress('mapping', 0.95, 'aligning to the phone\'s AR frame');
-      const ref = join(work, 'ar_centres.txt');
-      writeFileSync(ref, p.align.map((f) => `${f.name} ${f.pose[12]} ${f.pose[13]} ${f.pose[14]}`).join('\n') + '\n');
-      await run(colmap, ['model_aligner', '--input_path', best.path, '--output_path', aligned, '--ref_images_path', ref,
-        '--ref_is_gps', '0', '--alignment_type', 'custom', '--alignment_max_error', '0.3'], { log, token });
-      if (existsSync(join(aligned, 'images.bin')) || existsSync(join(aligned, 'images.txt'))) {
-        modelDir = aligned;
-        mode = 'sfm-ar';
-        say('Aligned the solve to the phone\'s AR coordinates.');
-      }
-    } catch (e) {
-      if (e.cancelled) throw e;
+    progress('mapping', 0.95, 'aligning to the phone\'s AR frame');
+    if (await toPhone(p, best.path, aligned)) {
+      modelDir = aligned;
+      mode = 'sfm-ar';
+      say('Aligned the solve to the phone\'s AR coordinates.');
     }
   }
   if (mode === 'sfm') {

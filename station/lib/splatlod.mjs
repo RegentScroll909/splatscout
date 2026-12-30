@@ -110,22 +110,52 @@ export function quatOf(R) {
 }
 const qmul = ([aw, ax, ay, az], [bw, bx, by, bz]) => [aw * bw - ax * bx - ay * by - az * bz, aw * bx + ax * bw + ay * bz - az * by, aw * by - ax * bz + ay * bw + az * bx, aw * bz + ax * by - ay * bx + az * bw];
 
-/** The importance above which at most `max` splats are (importances of 0 never count). */
-function cutFor(imp, max) {
-  let lo = Infinity, hi = -Infinity;
-  for (const v of imp) if (v > 0) {
-    const l = Math.log(v);
-    if (l < lo) lo = l;
-    if (l > hi) hi = l;
+// SPZ v2 stores only x, y and z. Rounding those three bytes can change the reconstructed
+// w = sqrt(1 - x² - y² - z²) a lot near w = 0. Turning an ellipsoid by 180° around any of
+// its own axes flips two axis signs and leaves its covariance unchanged. Choose the turn
+// that puts the largest component in w, so |w| is at least 0.5 before rounding.
+function spzRotation(q) {
+  const [w, x, y, z] = q;
+  const largest = Math.max(Math.abs(w), Math.abs(x), Math.abs(y), Math.abs(z));
+  if (Math.abs(w) === largest) return q;
+  if (Math.abs(x) === largest) return [-x, w, z, -y];
+  if (Math.abs(y) === largest) return [-y, -z, w, x];
+  return [-z, y, -x, w];
+}
+
+/** Zero all but the n highest scores in place, for 0 < n < the number of positive scores. */
+function keepTop(imp, n) {
+  // Positive Float32 scores sort in the same order as their unsigned bits. Find the nth largest
+  // one byte at a time, with a 1 KiB histogram and no second copy of the millions of scores.
+  const bits = new Uint32Array(imp.buffer, imp.byteOffset, imp.length);
+  const hist = new Uint32Array(256);
+  let cut = 0, mask = 0, take = n, ties = 0;
+  for (let shift = 24; shift >= 0; shift -= 8) {
+    hist.fill(0);
+    for (let i = 0; i < bits.length; i++) {
+      const v = bits[i];
+      if ((v & mask) === cut) hist[(v >>> shift) & 255]++;
+    }
+    let b = 255;
+    while (hist[b] < take) take -= hist[b--];
+    cut |= b << shift;
+    mask |= 255 << shift;
+    ties = hist[b];
   }
-  const B = 4096, h = new Uint32Array(B), w = (hi - lo) / B || 1;
-  for (const v of imp) if (v > 0) h[Math.min(B - 1, Math.floor((Math.log(v) - lo) / w))]++;
-  let n = 0;
-  for (let b = B - 1; b >= 0; b--) {
-    if (n + h[b] > max) return Math.exp(lo + (b + 1) * w);
-    n += h[b];
+  // Keep every higher score, plus exactly 'take' of the 'ties' at the cut. Space them evenly in
+  // file order so a run of equal scores sorted by position doesn't lose one end of the scene.
+  let credit = Math.floor(ties / 2);
+  for (let i = 0; i < bits.length; i++) {
+    if (bits[i] > cut) continue;
+    if (bits[i] === cut) {
+      credit += take;
+      if (credit >= ties) {
+        credit -= ties;
+        continue;
+      }
+    }
+    bits[i] = 0;
   }
-  return 0;
 }
 
 /**
@@ -144,7 +174,7 @@ function cutFor(imp, max) {
  *   nearer still counts no more than it would there
  * @returns {Promise<{count: number, kept: number}>} splats in the .ply, and written
  */
-export async function splatLod({ ply, out, max, box = null, rot = null, inside = null, minOpacity = 0.03, eyes = null, near = 0.5 }) {
+export async function splatLod({ ply, out, max = Infinity, box = null, rot = null, inside = null, minOpacity = 0.03, eyes = null, near = 0.5 }) {
   const spz = /\.spz$/i.test(out);
   const fd = openSync(ply, 'r');
   try {
@@ -170,14 +200,14 @@ export async function splatLod({ ply, out, max, box = null, rot = null, inside =
         if (inside && !inside(x, y, z)) continue;
         const s = [f(o, 'scale_0'), f(o, 'scale_1'), f(o, 'scale_2')].map(Math.exp).sort((p, q) => q - p);
         imp[i + j] = Math.max(1e-30, (a * s[0] * s[1]) / (dist ? Math.max(dist(x, y, z), near) ** 2 : 1));
-        kept++;
+        if (Number.isFinite(imp[i + j])) kept++;
+        else imp[i + j] = 0;
       }
       await tick();
     }
-    const cut = kept > max ? cutFor(imp, max) : 0;
-    let n = 0;
-    for (const v of imp) if (v > cut) n++;
-    // Second pass: write the ones above the cut, in file order.
+    const n = Math.min(kept, Math.max(0, Math.floor(max)));
+    if (n > 0 && n < kept) keepTop(imp, n);
+    // Second pass: write the selected splats in file order.
     const buf = spz ? null : Buffer.alloc(n * ROW);
     const col = spz ? { pos: Buffer.alloc(n * 9), alpha: Buffer.alloc(n), rgb: Buffer.alloc(n * 3), scale: Buffer.alloc(n * 3), rot: Buffer.alloc(n * 3) } : null;
     let w = 0;
@@ -186,7 +216,7 @@ export async function splatLod({ ply, out, max, box = null, rot = null, inside =
       const m = Math.min(per, count - i);
       readSync(fd, chunk, 0, m * stride, dataStart + i * stride);
       for (let j = 0; j < m && w < n; j++) {
-        if (!(imp[i + j] > cut)) continue;
+        if (!imp[i + j]) continue;
         const o = j * stride, [x, y, z] = centre(o), alpha = byte(255 / (1 + Math.exp(-f(o, 'opacity'))));
         let q = [f(o, 'rot_0'), f(o, 'rot_1'), f(o, 'rot_2'), f(o, 'rot_3')];
         const qn = Math.hypot(...q) || 1;
@@ -197,6 +227,7 @@ export async function splatLod({ ply, out, max, box = null, rot = null, inside =
           col.alpha[w] = alpha;
           for (let k = 0; k < 3; k++) col.rgb[w * 3 + k] = byte((color ? f(o, 'f_dc_' + k) : GREY) * SPZ_COLOR + 127.5);
           for (let k = 0; k < 3; k++) col.scale[w * 3 + k] = byte((f(o, 'scale_' + k) + 10) * 16);
+          q = spzRotation(q);
           const sign = q[0] < 0 ? -127.5 : 127.5; // q and -q are the same turn: the one with w >= 0, so w needn't be kept
           for (let k = 0; k < 3; k++) col.rot[w * 3 + k] = byte(q[k + 1] * sign + 127.5);
         } else {

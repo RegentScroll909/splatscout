@@ -100,7 +100,10 @@ export async function selectFrames({ ffmpeg, ffprobe, file, maxFrames = 400, eve
   let cum = 0;
 
   await new Promise((resolve, reject) => {
-    const child = spawn(ffmpeg, ['-v', 'error', '-i', file, '-vf', vf, '-f', 'rawvideo', '-pix_fmt', 'gray', '-'], { windowsHide: true });
+    // Keep one score per decoded frame. Filling timestamp gaps with duplicates on variable-rate video
+    // would shift these indices away from the frames that extractFrames and extract360 select by n.
+    const child = spawn(ffmpeg, ['-v', 'error', '-i', file, '-vf', vf, '-fps_mode', 'passthrough', '-f', 'rawvideo', '-pix_fmt', 'gray', '-'], { windowsHide: true });
+    child.once('error', reject);
     if (token) token.child = child;
     let buf = Buffer.alloc(0);
     child.stdout.on('data', (chunk) => {

@@ -367,7 +367,7 @@ function historyCard(j) {
     o.box,
     h('div', { class: 'actions' }, h('button', { class: 'btn primary small', onclick: () => api(`/api/jobs/${j.id}/process`, o.read()) }, icon('play'), 'Queue it')));
   const info = [];
-  if (j.colmap) info.push(`${j.colmap.images} placed (${j.colmap.mode === 'ar-poses' ? 'AR positions' : j.colmap.mode === 'sfm-ar' ? 'SfM, AR frame' : 'SfM'})`);
+  if (j.colmap) info.push(`${j.colmap.images} placed (${j.colmap.mode === 'ar-poses' ? 'from AR positions' : 'from the photos'})`);
   if (j.result && j.result.info && j.result.info.training) {
     const t = j.result.info.training;
     if (t.splats) info.push(`${(t.splats / 1e6).toFixed(2)} M splats`);

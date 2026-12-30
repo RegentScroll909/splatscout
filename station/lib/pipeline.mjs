@@ -10,7 +10,7 @@ import { reconstruct, viewHint, countImages, modelStats } from './colmap.mjs';
 import { trainBrush, HOLD_OUT_EVERY } from './trainer.mjs';
 import { selectFrames, extractFrames, probeVideo, isEquirect, extract360, viewSize, rigConfig, VIEWS_360 } from './video.mjs';
 import { run } from './run.mjs';
-import { cropPly, CROP_MARGIN } from './crop.mjs';
+import { cropPly, saveUncropped, CROP_MARGIN } from './crop.mjs';
 import { walkInputs, walkMapFor, readCameras } from './walkmap.mjs';
 import { PRESETS, saveConfig } from './config.mjs';
 
@@ -31,11 +31,11 @@ const MAX_360_FRAMES = 160; // × 9 views each
 // Processing a capture again (another quality setting, a run the PC didn't finish) used to solve the cameras
 // again first: a quarter of an hour for a 1,000-photo scan, for the same answer. A finished solve is noted in
 // colmap/solve.json with what it was made from, and the next run uses it when none of that has changed.
-// (That includes the code that makes a solve: an update to these two files redoes saved ones. Their text counts,
+// (That includes the code that makes a solve: an update to these three files redoes saved ones. Their text counts,
 // not how git wrote their line ends on this PC.)
 const SOLVE_CODE = (() => {
   const here = dirname(fileURLToPath(import.meta.url)), h = createHash('sha1');
-  for (const f of ['pipeline.mjs', 'colmap.mjs']) h.update(readFileSync(join(here, f), 'utf8').replace(/\r\n/g, '\n'));
+  for (const f of ['pipeline.mjs', 'colmap.mjs', 'solvecheck.mjs']) h.update(readFileSync(join(here, f), 'utf8').replace(/\r\n/g, '\n'));
   return h.digest('hex').slice(0, 12);
 })();
 
@@ -157,7 +157,8 @@ export async function processJob(job, ctx) {
     ctx.say(`Using the camera solve from this capture's last run (same photos, same settings): ${rec.stats.images} of ${nImages} photos placed, ${(rec.stats.reprojError || 0).toFixed(2)} px. Tick "Solve cameras again" to redo it.`);
   } else {
     rmSync(join(dir, 'colmap', 'solve.json'), { force: true });
-    if (posed) ctx.say(`Using AR poses for ${posed.frames.length} of ${nImages} photos as a starting point.`);
+    if (posed) ctx.say(posed.hold ? `Using AR poses for ${posed.frames.length} of ${nImages} photos as a starting point.`
+      : `${posed.frames.length} of ${nImages} photos have AR positions: they give the solve its size and level, and check it.`);
     rec = await reconstruct({
       colmap: T.colmap,
       imagesDir: photos,
@@ -238,7 +239,6 @@ export async function processJob(job, ctx) {
   // ---------------------------------------------------------------- finish
   ctx.stage('finish', 0);
   const lib = libraryFolder(cfg, job);
-  mkdirSync(lib, { recursive: true });
   const finalPly = join(lib, 'scene.ply');
   // Crop to the scan area marked on the phone (only possible when the splat is in the AR frame).
   let crop = null;
@@ -263,7 +263,7 @@ export async function processJob(job, ctx) {
       crop = null;
     }
   }
-  if (!crop) copyFileSync(tr.ply, finalPly);
+  if (!crop) saveUncropped(tr.ply, lib);
   const thumbSrc = pickThumb(rec.imagesDir);
   const thumb = join(lib, 'thumb.jpg');
   if (thumbSrc) {
@@ -373,8 +373,9 @@ async function prepareSource(source, outDir, ctx, { log, usePoses = true, progre
       camera = { model: 'SIMPLE_RADIAL', params: [i.fx, i.cx, i.cy, 0].map((v) => v.toFixed(4)).join(','), single: true };
     } else {
       camera = { model: 'SIMPLE_RADIAL', params: null, single: false };
-      // Club photos say which lens each has: one camera per lens (see lensGroups).
+      // Club photos say which lens each has: one camera per lens (see lensGroups). A scan's are all the phone's own.
       if (manifest.frames.some((f) => f.lens)) lenses = lensGroups(manifest.frames);
+      else if (tracking === '6dof') lenses = scanLenses(manifest.frames);
     }
     const sparseIn = join(outDir, 'poses', 'colmap', 'sparse', '0');
     if (tracking === '6dof' && existsSync(join(sparseIn, 'images.txt'))) {
@@ -382,7 +383,7 @@ async function prepareSource(source, outDir, ctx, { log, usePoses = true, progre
         readFileSync(join(sparseIn, 'images.txt'), 'utf8').split('\n').filter((l) => l && !l.startsWith('#')).map((l) => l.trim().split(/\s+/)).filter((p) => p.length >= 10).map((p) => p[9]),
       );
       const looks = closeupLooks(manifest);
-      const frames = manifest.frames.filter((f) => f.pose && names.has(basename(f.file))).map((f) => withLook({ name: basename(f.file), pose: f.pose }, looks));
+      const frames = manifest.frames.filter((f) => f.pose && names.has(basename(f.file))).map((f) => withLook({ name: basename(f.file), pose: f.pose, t: f.t }, looks));
       if (frames.length >= 10) arFrames = frames;
       // Club photos: one outing's AR poses, with other photos placed around them (see posedReconstruction's `hold`).
       if (usePoses && frames.length >= 20) posed = { modelDir: sparseIn, frames, hold: (manifest.capture && manifest.capture.engine) === 'club-photos' };
@@ -438,11 +439,32 @@ export function scanParts(manifest, mainFrames) {
     part: (listed.get(space) && listed.get(space).part) || i + 1,
     space,
     names: fs.map((f) => basename(f.file)),
-    frames: fs.filter((f) => f.tracked && f.pose).map((f) => withLook({ name: basename(f.file), pose: f.pose }, looks)),
+    frames: fs.filter((f) => f.tracked && f.pose).map((f) => withLook({ name: basename(f.file), pose: f.pose, t: f.t }, looks)),
     main: space === main[0],
     bounds: ok(listed.get(space) && listed.get(space).bounds) || (space === main[0] ? ok(manifest.bounds) : null),
   }));
   return parts.sort((a, b) => b.main - a.main || a.part - b.part);
+}
+
+/**
+ * A scan's photos by lens when they don't all have the same one: the phone was turned part-way, so width and height
+ * swap. AR tracking gives each photo's lens exactly, so each group is one PINHOLE camera kept to it. (Left to guess a
+ * lens for every photo, COLMAP gave the 388 photos of one scan focal lengths from 1,101 to 2,571 px; the Pixel's is
+ * 1,374.) Null when a photo has no lens, or when they hardly repeat.
+ * @returns {Array<{names: string[], camera: {model: string, params: string, single: boolean}}>|null}
+ */
+export function scanLenses(frames) {
+  const groups = [];
+  for (const f of frames) {
+    const i = f.intrinsics;
+    if (!i || !(i.fx > 0 && i.fy > 0)) return null;
+    const v = [i.fx, i.fy, i.cx, i.cy];
+    let g = groups.find((x) => x.w === i.w && x.h === i.h && x.v.every((y, k) => Math.abs(y - v[k]) < 0.005 * i.fx));
+    if (!g) groups.push((g = { w: i.w, h: i.h, v, names: [] }));
+    g.names.push(basename(f.file));
+    if (groups.length > 12) return null;
+  }
+  return groups.map((g) => ({ names: g.names, camera: { model: 'PINHOLE', params: g.v.map((x) => (+x).toFixed(4)).join(','), single: true } }));
 }
 
 /**
@@ -584,12 +606,32 @@ function pickThumb(dir) {
   return sub ? pickThumb(join(dir, sub)) : null;
 }
 
-const safe = (s) => (s || 'Unknown').replace(/[<>:"/\\|?*\x00-\x1f]+/g, '_').trim().slice(0, 60) || 'Unknown';
+const safe = (s) => String(s || 'Unknown').replace(/[<>:"/\\|?*\x00-\x1f]+/g, '_').trim().slice(0, 60).replace(/[. ]+$/, '') || 'Unknown';
 
+/** Reserve a new folder, or find this job's own folder on a retry. Batch imports can share a minute. */
 export function libraryFolder(cfg, job) {
   const d = new Date(job.created);
   const stamp = `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}_${String(d.getHours()).padStart(2, '0')}${String(d.getMinutes()).padStart(2, '0')}`;
-  return join(cfg.dirs.library, safe(job.building), safe(job.room), stamp);
+  const parent = join(cfg.dirs.library, safe(job.building), safe(job.room));
+  mkdirSync(parent, { recursive: true });
+  // Check all numbered copies first. An earlier slot may have been freed since this job was shared.
+  for (const name of readdirSync(parent)) {
+    if (name !== stamp && !name.startsWith(stamp + '-')) continue;
+    const folder = join(parent, name);
+    try {
+      const info = JSON.parse(readFileSync(join(folder, 'info.json'), 'utf8'));
+      if (job.id && info.jobId === job.id) return folder;
+    } catch {} // Unknown ownership. Leave it alone.
+  }
+  for (let i = 1; ; i++) {
+    const folder = join(parent, i === 1 ? stamp : `${stamp}-${i}`);
+    try {
+      mkdirSync(folder);
+      return folder;
+    } catch (e) {
+      if (e.code !== 'EEXIST') throw e;
+    }
+  }
 }
 
 /**

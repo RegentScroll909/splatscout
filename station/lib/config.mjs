@@ -56,7 +56,7 @@ const DEFAULTS = {
   port: 8787,
   workDir: join(homedir(), 'SplatStation'),
   preset: 'standard',
-  usePoses: true, // use SplatScout AR poses to guide COLMAP when available
+  usePoses: true, // use SplatScout's AR poses when available: a scan's size and level, and a check on its camera solve
   cropToBounds: true, // crop splats to the scan area marked in SplatScout 2.0
   adbAutoImport: true, // watch for a phone plugged in over USB and list the SplatScout ZIPs on it
   phoneAutoImport: false, // copy every new export from the phone by itself (otherwise you pick them)

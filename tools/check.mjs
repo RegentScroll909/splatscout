@@ -1,6 +1,6 @@
 // Self-checks for the platform-independent core (run: node tools/check.mjs).
 import assert from 'node:assert/strict';
-import { writeFileSync, mkdtempSync, readFileSync, mkdirSync, existsSync, readdirSync, rmSync, utimesSync } from 'node:fs';
+import { writeFileSync, mkdtempSync, readFileSync, mkdirSync, existsSync, readdirSync, rmSync, utimesSync, renameSync, copyFileSync } from 'node:fs';
 import { tmpdir, networkInterfaces } from 'node:os';
 import { join } from 'node:path';
 import { execFileSync } from 'node:child_process';
@@ -153,6 +153,45 @@ test('flow tracker measures image shift', () => {
   const r = f.update(crop(14, 18), 160, 90); // camera moved: content shifts +6 x, -3 y
   near([r.tx, r.ty], [6, -3], 0.6, 'shift');
   assert.ok(Math.abs(r.scale - 1) < 0.02);
+});
+
+test('flow tracker ignores blank walls and resolves repeated patterns without invented movement', () => {
+  const w = 160, h = 90;
+  const flow = new FlowTracker();
+  const blank = new Uint8Array(w * h).fill(160);
+  flow.update(blank, w, h);
+  assert.equal(flow.update(blank, w, h), null);
+
+  const checker = (size, dx = 0) => Uint8Array.from({ length: w * h }, (_, i) => {
+    const col = Math.floor(((i % w) - dx) / size), row = Math.floor(i / w / size);
+    return (col + row) & 1 ? 180 : 60;
+  });
+  for (const size of [4, 11]) {
+    flow.reset();
+    flow.update(checker(size), w, h);
+    const still = flow.update(checker(size), w, h);
+    near([still.tx, still.ty, still.scale], [0, 0, 1], 1e-6, 'stationary checkerboard');
+    const moved = flow.update(checker(size, 2), w, h);
+    near([moved.tx, moved.ty], [2, 0], 0.1, 'moving checkerboard');
+  }
+});
+
+test('a manual photo releases the pending automatic candidate and keeps photos in time order', () => {
+  const k = new Keyframer();
+  let releases = 0;
+  const pending = { release: () => releases++ };
+  const state = (t, x) => ({ t, pose: poseLookDir([x, 1.4, 0], [0, 0, -1]), depthMed: 2 });
+  k.committed(state(1, 0));
+  const early = state(2.1, 0.13);
+  assert.equal(k.offer({ t: early.t, novelty: k.novelty(early), relSharp: 1, blurRisk: 0, ok: true, data: pending }), null);
+  assert.equal(releases, 0);
+  k.committed(state(2.25, 0.19)); // manual shutter bypasses offer()
+  assert.equal(k.seeking, false);
+  assert.equal(releases, 1);
+  const later = state(2.45, 0.42);
+  const next = k.offer({ t: later.t, novelty: k.novelty(later), relSharp: 0.85, blurRisk: 0.1, ok: true });
+  assert.equal(next.commit.t, later.t);
+  assert.equal(releases, 1);
 });
 
 test('direction sphere counts distinct viewpoints', () => {
@@ -988,7 +1027,9 @@ test('station: AR poses for only some photos (club photos) are matched and numbe
     return { name: `${String(i + 1).padStart(4, '0')}.jpg`, pose: Array.from(poseLookDir([Math.cos(a) * 2, 1.5, Math.sin(a) * 2], [-Math.cos(a), 0, -Math.sin(a)])), intr: lens };
   });
   const names = [...frames.map((f) => f.name), ...Array.from({ length: 30 }, (_, i) => `${String(41 + i).padStart(4, '0')}.jpg`)];
-  assert.deepEqual(posedPairs(frames.slice(0, 38), frames.map((f) => f.name)), posePairs(frames.slice(0, 38)), 'nearly all posed: the pose pairs alone');
+  assert.deepEqual(posedPairs(frames, frames.map((f) => f.name)), posePairs(frames), 'fully posed: unchanged');
+  const almost = posedPairs(frames.slice(0, 38), frames.map((f) => f.name));
+  assert.ok(almost.includes('0038.jpg 0039.jpg') && almost.includes('0039.jpg 0040.jpg'), 'the last two photos still get matches');
   const mixed = posedPairs(frames, names), posed = new Set(frames.map((f) => f.name));
   assert.ok(mixed.includes('0041.jpg 0042.jpg'), 'photos without a pose are matched along their own order');
   assert.ok(mixed.some((p) => posed.has(p.split(' ')[0]) !== posed.has(p.split(' ')[1])), 'and against the posed ones');
@@ -1020,7 +1061,23 @@ test('station: AR poses for only some photos (club photos) are matched and numbe
   assert.deepEqual(strayedFromAR(imagesFromText(adjusted), frames), ['0002.jpg']);
 });
 
-const { cropPly } = await import('../station/lib/crop.mjs');
+test('station: matching bridges gaps in tracking, even in a mostly posed scan', () => {
+  const names = Array.from({ length: 800 }, (_, i) => String(i + 1).padStart(4, '0') + '.jpg');
+  const known = names.flatMap((name, i) => i === 0 || (i >= 380 && i < 419) ? []
+    : [{ name, pose: poseLookDir([i / 100, 1.5, 0], [0, 0, -1]) }]);
+  const original = posePairs(known);
+  const pairs = posedPairs(known, names.slice().reverse()); // the directory listing need not be sorted
+  const set = new Set(pairs);
+  assert.ok(original.every((pair) => set.has(pair)), 'all existing AR matches are retained');
+  assert.ok(pairs.length <= original.length + 28 * 40, 'at most 28 additional matches per unposed photo');
+  assert.equal(set.size, pairs.length);
+  assert.ok(pairs.every((pair) => { const [a, b] = pair.split(' '); return a < b; }), 'no self or reversed pairs');
+  assert.equal(new Set(pairs.flatMap((pair) => pair.split(' '))).size, names.length, 'every photo can be matched');
+  assert.ok(set.has('0001.jpg 0002.jpg') && set.has('0399.jpg 0400.jpg'), 'temporal neighbours at the start and in a gap');
+  assert.ok(set.has('0380.jpg 0400.jpg') && set.has('0400.jpg 0420.jpg'), 'the middle of a long gap connects to both posed edges');
+});
+
+const { cropPly, cropSources, saveUncropped } = await import('../station/lib/crop.mjs');
 test('station crops a splat to the scan area', () => {
   // Tiny 3DGS-style PLY: x, y, z, opacity per splat.
   const pts = [[1, 1, 1], [5, 1, 1], [1, -2, 1], [2.9, 0.5, 2.9], [3.4, 0.5, 1]]; // the last one is within the 0.5 m margin
@@ -1066,13 +1123,25 @@ test('station crop keeps the big background splats and can be changed or undone 
   // A wider outline brings the floater back.
   cropPly([scene, outside], scene, { ...area, poly: [[0, 0], [6, 0], [6, 3], [0, 3]] }, 0.5, { outside });
   assert.deepEqual(ids(scene), [0, 1, 2, 4]);
+  assert.deepEqual(cropSources(dir, { removed: 1 }), { sources: [scene, outside], whole: true });
+  for (const c of [null, { off: true }, { removed: 0 }]) {
+    assert.deepEqual(cropSources(dir, c), { sources: [scene], whole: true }, 'ignore left-overs from an older run');
+  }
+  saveUncropped(join(dir, 'trained.ply'), dir);
+  assert.ok(!existsSync(outside));
+  assert.deepEqual(ids(scene), [0, 1, 2, 3, 4]);
+  assert.deepEqual(cropSources(dir, { removed: 1 }), { sources: [scene], whole: false });
+  // A partial write must not turn into zero-filled vertices or replace the current scene.
+  writeFileSync(outside, readFileSync(scene).subarray(0, -1));
+  assert.throws(() => cropPly([scene, outside], scene, null, 0, { outside }), /Incomplete PLY/);
+  assert.deepEqual(ids(scene), [0, 1, 2, 3, 4]);
 });
 
 // ---- walk mode: a made-up splat of two rooms joined by a doorway, in the AR frame (phone at y≈0).
 // Floor at y = -1.4 over x 0–6, z 0–4 with a shiny hole in it; textured walls at z = 0, x = 0 and
 // x = 3 (doorway at z 1.5–2.5); a plain wall at x = 6 made of a few big flat splats; no wall at
 // z = 4 (the floor just ends); a table in the second room; faint floaters in mid-air.
-const { buildWalkMap, readCameras, walkMapFor } = await import('../station/lib/walkmap.mjs');
+const { buildWalkMap, readCameras, walkMapFor, walkInputs } = await import('../station/lib/walkmap.mjs');
 const { decodeMap, Walker, FLOOR, BLOCK, toScene, toWalk } = await import('../station/web/walk.js');
 function walkScene() {
   const s = [];
@@ -1119,6 +1188,29 @@ const walkMap = decodeMap(await buildWalkMap(join(walkDir, 'scene.ply'), { cams:
 // The same scene as an unposed (video) solve might give it: half size and upside down, so up is -y.
 writeWalkPly(join(walkDir, 'flipped.ply'), walkScene(), 0.5, true);
 const flippedMap = decodeMap(await buildWalkMap(join(walkDir, 'flipped.ply'), { cams: walkCams(0.5, true), up: [0, -1, 0], metric: false }));
+{
+  // After removing a job, a new walk map can still use the path levelled for the building view.
+  const folder = join(walkDir, 'saved');
+  mkdirSync(folder);
+  const view = { position: [0.75, 0, -0.3], lookAt: [1.75, 0, -0.3], up: [0, -1, 0] };
+  const ply = join(walkDir, 'flipped.ply');
+  const one = await buildWalkMap(ply, walkInputs({ folder, view }));
+  assert.ok(Math.abs(one.scale - flippedMap.scale) < 0.01, 'the start view alone has a non-empty floor search');
+  const cams = walkCams(0.5).map((c) => [...c.C, ...c.fwd, 0, 1, 0]);
+  writeFileSync(join(folder, 'scene.cameras.json'), JSON.stringify({ rot: [1, 0, 0, 0, -1, 0, 0, 0, -1], cams }));
+  const inputs = walkInputs({ folder, view });
+  assert.equal(inputs.cams.length, cams.length);
+  near(inputs.cams[1].C, walkCams(0.5, true)[1].C);
+  const rebuilt = await buildWalkMap(ply, inputs);
+  assert.deepEqual(rebuilt.stats, flippedMap.stats);
+  // Faint points far below an elevated scene should not shift the floor percentile to zero.
+  const raised = walkScene().map((p) => ({ ...p, y: p.y + 20 }));
+  writeWalkPly(join(folder, 'raised.ply'), raised.concat(raised.slice(0, 1000).map((p) => ({ ...p, a: 0.001 }))));
+  const elevated = await buildWalkMap(join(folder, 'raised.ply'), { metric: false, cams: walkCams().map((c) => ({ ...c, C: [c.C[0], 20, c.C[2]] })) });
+  assert.ok(Math.abs(elevated.scale - 1.5 / 1.4) < 0.01);
+  passed++;
+  console.log('  ok walk map rebuilds from saved cameras or just the start view, ignoring transparent splats');
+}
 // Walk from (x, z) straight towards (tx, tz) for up to `far` metres; returns where you end up.
 const walkTo = (w, x, z, tx, tz, far = 8) => {
   w.place(x, z);
@@ -1481,6 +1573,20 @@ test('station reads camera centres from COLMAP text and binary models alike', ()
   }
 });
 
+{
+  const { viewHint } = await import('../station/lib/colmap.mjs');
+  const fallback = join(walkDir, 'final_txt');
+  const hint = await viewHint('no-converter-needed', join(walkDir, 'bin'), fallback);
+  near(hint.position, walkCams()[0].C);
+  near(hint.lookAt, [3, 0, 0.6]);
+  assert.ok(!existsSync(fallback), 'a readable binary model needs no full text copy');
+  const truncated = join(walkDir, 'partial');
+  mkdirSync(truncated);
+  writeFileSync(join(truncated, 'images.bin'), readFileSync(join(walkDir, 'bin', 'images.bin')).subarray(0, -1));
+  assert.throws(() => readCameras(truncated), /observations end too soon/);
+  passed++;
+  console.log('  ok viewer uses the binary camera model directly');
+}
 const { partAreas, lensGroups } = await import('../station/lib/pipeline.mjs');
 const { mergePairs } = await import('../station/lib/colmap.mjs');
 test('merging phones: pairs within and across captures; each scan area lands in the main phone\'s coordinates', () => {
@@ -2362,7 +2468,12 @@ await (async () => {
   const main = centres(file('poses/colmap/sparse/0/images.txt').data), other = centres(file('poses/parts/2/colmap/sparse/0/images.txt').data);
   assert.deepEqual([main.length, other.length], [cut, rec.length - cut], 'one COLMAP model per part');
   near(other[0][1], frames[cut].pose.slice(12, 15), 1e-3, 'part 2 in its own AR coordinates');
-  assert.ok(JSON.parse(file('poses/transforms.json').data).frames.every((f) => f.segment === 1), 'transforms.json: the main part, segment by segment');
+  const transforms = JSON.parse(file('poses/transforms.json').data);
+  assert.deepEqual(transforms.frames.map((f) => f.file_path), main.map(([n]) => `../images/${n}`),
+    'the paths in poses/transforms.json reach the main images one folder up');
+  assert.ok(main.every(([n]) => file(`images/${n}`)), 'the referenced photos are in the archive');
+
+  assert.ok(transforms.frames.every((f) => f.segment === 1), 'transforms.json: the main part, segment by segment');
 
   // SplatStation: the parts, main first, each with its AR poses in its own coordinates.
   const mainNames = new Set(main.map(([n]) => n));
@@ -2536,6 +2647,31 @@ test('360 video: views cut from each frame make a rig that turns the right way',
   });
 });
 
+{
+  const { detectTools } = await import('../station/lib/config.mjs');
+  const { ffmpeg, ffprobe } = detectTools();
+  if (ffmpeg && ffprobe) {
+    const { selectFrames, extractFrames } = await import('../station/lib/video.mjs');
+    const dir = mkdtempSync(join(tmpdir(), 'splat-vfr-'));
+    try {
+      // A gap in the timestamps, like a phone dropping frames. The stream has 40 frames in 60 time slots.
+      const file = join(dir, 'gap.mkv');
+      execFileSync(ffmpeg, ['-v', 'error', '-f', 'lavfi', '-i', 'testsrc2=s=128x72:r=30:d=2',
+        '-vf', "select='lt(n,15)+gte(n,35)'", '-fps_mode', 'passthrough', '-c:v', 'ffv1', file], { windowsHide: true });
+      const { total, selected, info } = await selectFrames({ ffmpeg, ffprobe, file, every: 0.5 });
+      assert.equal(total, 40, 'one score per decoded frame, with no duplicates in the gap');
+      assert.ok(selected.length >= 2 && selected.every((i) => i < total));
+      const count = await extractFrames({ ffmpeg, file, frames: selected, info, outDir: join(dir, 'images') });
+      assert.equal(count, selected.length, 'all selected frame numbers exist at extraction');
+      await assert.rejects(selectFrames({ ffmpeg: join(dir, 'missing-ffmpeg'), ffprobe, file }), { code: 'ENOENT' });
+      passed++;
+      console.log('  ok video: variable-rate analysis and extraction use the same frame indices');
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  }
+}
+
 // Measured quality: Brush holds photos back and logs a score; these lines are copied from Brush 0.3.
 const { brushEval, trainBrush, HOLD_OUT_EVERY } = await import('../station/lib/trainer.mjs');
 test('measured quality: PSNR and SSIM read from Brush\'s log, the last eval counts', () => {
@@ -2565,7 +2701,7 @@ const say = (s) => /brush_cli=info/.test(process.env.RUST_LOG || '') && console.
 writeFileSync(out + '/args.json', JSON.stringify({ args: a, log: process.env.RUST_LOG }));
 say('Loaded dataset with ' + (split ? '213 training, 20' : '233 training, 0') + ' eval views');
 if (split && +opt('--eval-every') <= steps) say('Eval iter ' + steps + ': PSNR 24.123456, ssim 0.8123456');
-writeFileSync(out + '/splat_' + steps + '.ply', 'ply\\nformat binary_little_endian 1.0\\nelement vertex 1234\\nend_header\\n');
+writeFileSync(out + '/splat_' + steps + '.ply', Buffer.concat([Buffer.from('ply\\nformat binary_little_endian 1.0\\nelement vertex 1234\\nproperty float x\\nproperty float y\\nproperty float z\\nend_header\\n'), Buffer.alloc(1234 * 12)]));
 say('Done training! Took FormattedDuration(1s).');
 `);
   const train = (holdOut, name) => trainBrush({
@@ -2644,7 +2780,7 @@ const tick = setInterval(() => {
   if (existsSync(out + '/hang') && i >= 2 * every) return clearInterval(tick), setInterval(() => {}, 1000);
   if (i < steps) return;
   clearInterval(tick);
-  writeFileSync(out + '/splat_' + steps + '.ply', 'ply\\nformat binary_little_endian 1.0\\nelement vertex 4321\\nend_header\\n');
+  writeFileSync(out + '/splat_' + steps + '.ply', Buffer.concat([Buffer.from('ply\\nformat binary_little_endian 1.0\\nelement vertex 4321\\nproperty float x\\nproperty float y\\nproperty float z\\nend_header\\n'), Buffer.alloc(4321 * 12)]));
   say('Done training! Took FormattedDuration(1s).');
 }, 40);
 `);
@@ -2686,6 +2822,26 @@ const tick = setInterval(() => {
   console.log('  ok training: a job processed again shows and returns its own run (not the last run\'s snapshots); a run gone silent is said and ended');
 })();
 
+{
+  const dir = mkdtempSync(join(tmpdir(), 'export-'));
+  const fake = join(dir, 'brush.mjs');
+  const previous = join(dir, 'splat_3000.ply');
+  const earlier = join(dir, 'splat_9000.ply');
+  const header = 'ply\nformat binary_little_endian 1.0\nelement vertex 1\nproperty float x\nproperty float y\nproperty float z\nend_header\n';
+  for (const file of [previous, earlier]) writeFileSync(file, Buffer.concat([Buffer.from(header), Buffer.alloc(12)]));
+  const shown = [];
+  const train = () => trainBrush({ brush: process.execPath, dataset: fake, outDir: dir,
+    preset: { steps: 3000, maxResolution: 1280, maxSplats: 1e6 }, progress: () => {}, onExport: (_, iter) => shown.push(iter) });
+  writeFileSync(fake, '// A run that produced no new file.\n');
+  await assert.rejects(train(), /without exporting a new/);
+  writeFileSync(fake, `import { writeFileSync } from 'node:fs'; writeFileSync(${JSON.stringify(previous)}, ${JSON.stringify(header)});`);
+  await assert.rejects(train(), /incomplete/);
+  assert.deepEqual(shown, []);
+  assert.ok(existsSync(earlier), 'a missing or incomplete result does not trigger snapshot cleanup');
+  passed++;
+  console.log('  ok training rejects stale and incomplete final exports');
+}
+
 const { withRetries, whyStopped } = await import('../station/lib/colmap.mjs');
 await (async () => {
   // COLMAP 4.2's matcher stopped on this, a third of the way through a 1,026-photo scan; the next try passed.
@@ -2712,7 +2868,7 @@ await (async () => {
   console.log('  ok COLMAP\'s matcher: stopped by chance, it is sent on from where it stopped (three tries; not when cancelled)');
 })();
 
-const { matchAgreement, lapsApart } = await import('../station/lib/colmap.mjs');
+const { matchAgreement, lapsApart, canCompareLaps } = await import('../station/lib/colmap.mjs');
 await (async () => {
   // A solve that came apart lap by lap: a real scan's model ("Tezt7") looked fine at 0.54 px, yet of the matches
   // between photos taken minutes apart only 1.4% were the same 3-D point (55% for photos taken together), and its
@@ -2752,6 +2908,10 @@ await (async () => {
   const held = await matchAgreement(db, writeModel('held', [[1, '0001.jpg', first], [2, '0002.jpg', second], [70, '0070.jpg', range((k) => (k < 90 ? k : -1))]]));
   assert.equal(held.far, 0.9);
   assert.ok(!lapsApart(held, { minPairs: 1 }));
+  assert.ok(!canCompareLaps(held), 'one good pair cannot confirm that a second solve fixed the laps');
+  assert.ok(!canCompareLaps(null) && !canCompareLaps({ ...held, far: null, farPairs: 100 }));
+  assert.ok(!canCompareLaps({ ...held, near: 0.01, farPairs: 100 }), 'no reliable nearby baseline');
+  assert.ok(canCompareLaps({ ...held, farPairs: 30 }));
   // A text model (COLMAP writes binary; this is the AR model the phone exports) can't be checked here.
   mkdirSync(join(dir, 'text'));
   writeFileSync(join(dir, 'text', 'images.txt'), '# images\n');
@@ -2797,6 +2957,222 @@ await (async () => {
   console.log('  ok camera solve: one stretch of a capture that came apart is found, though the whole capture averages fine');
 })();
 
+const { lookAlikes: ruledOut, dropLookAlikes, putBack, photoMisses, checkSolve } = await import('../station/lib/solvecheck.mjs');
+const { reconstruct, betterSolve, ENOUGH } = await import('../station/lib/colmap.mjs');
+const { scanLenses } = await import('../station/lib/pipeline.mjs');
+await (async () => {
+  // A hallway wall photographed on the way there and on the way back: 40 photos each way, 30 cm apart, all facing it.
+  // Some of it looks the same as another stretch (`twins`: [from, to, the other's start], in metres along the wall).
+  const { DatabaseSync } = await import('node:sqlite');
+  const LENS = [1374, 1374, 430, 960], name = (i) => `${String(i + 1).padStart(4, '0')}.jpg`, N = 80;
+  const at = (x, y, z, yaw = 0) => [Math.cos(yaw), 0, -Math.sin(yaw), 0, 0, 1, 0, 0, Math.sin(yaw), 0, Math.cos(yaw), 0, x, y, z, 1];
+  const taken = Array.from({ length: N }, (_, i) => at(i < 40 ? i * 0.3 : (N - 1 - i) * 0.3, 1.4 + 0.05 * Math.sin(i), i < 40 ? 0 : 0.6, 0.06 * Math.sin(i * 1.7)));
+  const moved = (pose, dx, dz = 0) => pose.map((v, k) => (k === 12 ? v + dx : k === 14 ? v + dz : v));
+  // The phone's own path: 25 cm of drift on the way back, plus whatever a test adds to photo i.
+  const phonePath = (extra = () => 0) => taken.map((pose, i) => ({ name: name(i), t: i * 0.6, pose: moved(pose, (i < 40 ? 0 : (i - 40) * 0.00625) + extra(i)) }));
+  const root = mkdtempSync(join(tmpdir(), 'photo-solve-'));
+  let seed = 7;
+  const random = () => (seed = (seed * 16807) % 2147483647) / 2147483647; // (the same hallway every time)
+  const world = (sub, twins = []) => {
+    const pts = [];
+    for (let k = 0; k < 1700; k++) pts.push({ id: k, look: k, p: [-1 + 14 * random(), 0.3 + 2.4 * random(), -3 + 0.8 * random() - 0.4] });
+    for (const [a, b, other] of twins) {
+      const from = pts.filter(({ p }) => p[0] >= a && p[0] < b);
+      for (const q of pts) if (q.p[0] >= other && q.p[0] < other + b - a) q.p[0] = -99; // (make room for the copy)
+      for (const q of from) pts.push({ id: pts.length, look: q.look, p: [q.p[0] - a + other, q.p[1], q.p[2]] });
+    }
+    // Each photo's features, and every pair's matches: real ones by point, look-alikes by what a point looks like.
+    const seen = taken.map((m) => {
+      const out = [];
+      for (const { id, look, p } of pts) {
+        const d = [0, 1, 2].map((k) => p[k] - m[12 + k]), r = d[0] * m[0] + d[2] * m[2], u = d[1], f = -(d[0] * m[8] + d[2] * m[10]);
+        const x = LENS[2] + (LENS[0] * r) / f + 0.6 * (random() - 0.5), y = LENS[3] - (LENS[1] * u) / f + 0.6 * (random() - 0.5);
+        if (f > 0.5 && x > 0 && x < 860 && y > 0 && y < 1920) out.push({ id, look, x, y });
+      }
+      return out;
+    });
+    const file = join(root, `${sub}.db`), d = new DatabaseSync(file);
+    d.exec(`create table cameras (camera_id integer primary key, model integer, width integer, height integer, params blob, prior_focal_length integer);
+      create table images (image_id integer primary key, name text, camera_id integer);
+      create table keypoints (image_id integer primary key, rows integer, cols integer, data blob);
+      create table two_view_geometries (pair_id integer primary key, rows integer, cols integer, data blob, config integer); begin`);
+    d.prepare('insert into cameras values (1, 1, 860, 1920, ?, 1)').run(Buffer.from(Float64Array.from(LENS).buffer));
+    seen.forEach((f, i) => {
+      d.prepare('insert into images values (?, ?, 1)').run(i + 1, name(i));
+      d.prepare('insert into keypoints values (?, ?, 4, ?)').run(i + 1, f.length, Buffer.from(Float32Array.from(f.flatMap(({ x, y }) => [x, y, 1, 0])).buffer));
+    });
+    const add = d.prepare('insert into two_view_geometries values (?, ?, 2, ?, ?)'), kinds = new Map();
+    for (let a = 0; a < N; a++) {
+      const byId = new Map(seen[a].map((f, k) => [f.id, k])), byLook = new Map(seen[a].map((f, k) => [f.look, k]));
+      for (let b = a + 1; b < N; b++) {
+        const real = [], twin = [];
+        seen[b].forEach((f, k) => (byId.has(f.id) ? real.push(byId.get(f.id), k) : byLook.has(f.look) && twin.push(byLook.get(f.look), k)));
+        const use = real.length >= twin.length ? real : twin;
+        if (use.length < 40) continue;
+        add.run((a + 1) * 2147483647 + b + 1, use.length / 2, Buffer.from(Uint32Array.from(use).buffer), use === real ? 2 : 9);
+        kinds.set(`${a} ${b}`, use === real);
+      }
+    }
+    d.exec('commit');
+    d.close();
+    return { file, twins: [...kinds.values()].filter((v) => !v).length, real: [...kinds.values()].filter(Boolean).length };
+  };
+  const left = (file) => { const d = new DatabaseSync(file, { readOnly: true }), r = d.prepare('select config, count(*) n from two_view_geometries group by config').all(); d.close(); return Object.fromEntries(r.map((x) => [x.config, x.n])); };
+  const model = (sub, poses, lens = LENS) => {
+    const dir = join(root, sub);
+    mkdirSync(dir, { recursive: true });
+    writeFileSync(join(dir, 'cameras.txt'), `1 PINHOLE 860 1920 ${lens.join(' ')}\n`);
+    writeFileSync(join(dir, 'images.txt'), poses.map((m, i) => m && `${i + 1} ${colmapQt(m).join(' ')} 1 ${name(i)}\n\n`).filter(Boolean).join(''));
+    writeFileSync(join(dir, 'points3D.txt'), '');
+    return dir;
+  };
+  const straight = phonePath(), good = model('good', taken);
+
+  // Matches the phone rules out: the two ends of the hallway look the same, 8 m apart.
+  const ends = world('ends', [[1, 3, 9]]), before = left(ends.file);
+  assert.ok(ends.twins > 50 && ends.real > 500, `both kinds of matches (${ends.twins} look-alike pairs, ${ends.real} real)`);
+  const off = await dropLookAlikes(ends.file, [straight]);
+  assert.deepEqual([off.dropped.length, off.of, off.limit, left(ends.file)], [ends.twins, ends.twins + ends.real, 2, { 2: ends.real }], 'every look-alike goes, every real one stays');
+  await putBack(ends.file, off.dropped);
+  assert.deepEqual(left(ends.file), before, 'they can be put back');
+  // Across a leap of the phone (3 m in 0.6 s), or between parts with their own coordinates, its poses say nothing.
+  const jumped = phonePath((i) => (i < 60 ? 0 : 3)), after = (p) => +p.pid / 2147483647 - 1 < 60 && p.pid % 2147483647 > 60;
+  assert.ok(!(await ruledOut(ends.file, [jumped])).pairs.some(after), 'no pair is judged across a leap');
+  assert.ok(!(await ruledOut(ends.file, [straight.slice(0, 60), straight.slice(60)])).pairs.some(after), 'or across two parts');
+  const guessed = join(root, 'guessed.db'), gd = (copyFileSync(ends.file, guessed), new DatabaseSync(guessed));
+  gd.exec('update cameras set prior_focal_length = 0');
+  gd.close();
+  assert.equal((await ruledOut(guessed, [straight])).pairs.length, 0, 'nor by a lens that COLMAP had to guess');
+
+  // How a solve is checked: by its photos' matches, and by the phone.
+  const plain = world('plain');
+  assert.equal((await dropLookAlikes(plain.file, [straight])).dropped.length, 0);
+  let c = await checkSolve(plain.file, good, [straight], N);
+  assert.deepEqual([c.placed, c.out, c.strays, c.breaks, c.slid, c.cut, c.share], [N, 0, [], [], [], [], 1], 'a good solve: every photo in place, 25 cm of drift or not');
+  near([c.size], [1], 0.03, 'and the right size');
+  const misses = await photoMisses(plain.file, { cameras: new Map([[1, { model: 'PINHOLE', params: LENS }]]), images: (await (await import('../station/lib/colmapmodel.mjs')).readModel(good)).images });
+  assert.ok([...misses.values()].every((m) => m.miss < 0.3 && m.pairs >= 8), 'matches within the pixel they were measured to');
+  c = await checkSolve(plain.file, model('one-off', taken.map((m, i) => (i === 20 ? moved(m, 0.3, 0.5) : i === 30 ? null : m))), [straight], N);
+  assert.deepEqual([c.placed, c.out, c.strays, c.share], [N - 1, 0, [name(20)], (N - 2) / N], 'a photo off by itself is found; one not placed counts against the solve');
+  // The way back where the phone has it, 25 cm off by the end: too little to see in the phone's path, plain in the matches.
+  c = await checkSolve(plain.file, model('as-tracked', straight.map((f) => f.pose)), [straight], N);
+  assert.ok(c.out > 15 && !c.strays.length && !c.breaks.length, `a solve that kept the phone's drift (${c.out} photos out of place)`);
+  // Torn: from photo 61 on, the far end laid over the near one. The photos either side of that don't fit together.
+  const bent = taken.map((m, i) => (i < 60 ? m : moved(m, 8)));
+  c = await checkSolve(plain.file, model('torn', bent), [straight], N);
+  assert.deepEqual([c.breaks.map((b) => [b.at, Math.round(b.dist)]), c.slid, c.cut.length, c.cut[0], c.share <= 0.75], [[[name(60), 8]], [], 20, name(60), true], 'where the solve parts from the phone, and what lies beyond');
+  // The phone is the one that's wrong: it leaps 1.4 m in 0.6 s, or slides 3 m in 3 s while the photos fit together.
+  const slide = (by, from = 62) => phonePath((i) => (i < from ? 0 : Math.min(1, (i - from + 1) / 5) * by));
+  for (const [path, dist] of [[phonePath((i) => (i < 60 ? 0 : 1.4)), 1.4], [slide(3), 3], [slide(1.6), 1.6]]) {
+    c = await checkSolve(plain.file, good, [path], N);
+    assert.deepEqual([c.breaks, c.slid.length, c.cut, c.share], [[], 1, [], 1], `the phone went ${dist} m wrong, not the solve`);
+    near([c.slid[0].dist], [dist], 0.25);
+  }
+  // A solve that isn't the size the phone measured is folded somewhere, however well its photos fit each other.
+  c = await checkSolve(plain.file, model('big', taken.map((m) => m.map((v, k) => (k > 11 && k < 15 ? 4 * v : v)))), [straight], N);
+  assert.deepEqual([Math.round(c.size), c.share], [4, 0]);
+  // Which solve is used.
+  const [a, b] = [0.9, 0.97].map((share) => ({ check: { share } }));
+  assert.ok(betterSolve(a, b) === b && betterSolve(b, a) === b && betterSolve(null, a) === a && betterSolve(a, null) === a && betterSolve(a, { check: { share: 0.9 } }) === a && ENOUGH === 0.95);
+  passed++;
+  console.log('  ok camera solve: look-alike matches are ruled out by the phone, and every photo of a solve is checked by its matches and the phone');
+
+  // The whole step, with a stand-in for COLMAP: node itself, run where its commands are small scripts. Its mapper
+  // gives the model named 'first' the first time, if there is one, then 'bent' while over 20 pairs of look-alikes are
+  // left in the database, else 'solved' (none: it fails).
+  const bin = join(root, 'bin'), images = join(root, 'images');
+  mkdirSync(bin);
+  mkdirSync(images);
+  for (let i = 0; i < N; i++) writeFileSync(join(images, name(i)), 'x');
+  writeFileSync(join(bin, 'tool.cjs'), `
+    const fs = require('fs'), path = require('path'), cmd = path.basename(process.argv[1]);
+    const arg = (k) => process.argv[process.argv.indexOf(k) + 1], out = process.argv.includes('--output_path') && arg('--output_path');
+    const copy = (from, to) => { for (const f of fs.readdirSync(from)) if (f.endsWith('.txt')) fs.copyFileSync(path.join(from, f), path.join(to, f)); };
+    const photos = (dir) => fs.readFileSync(path.join(dir, 'images.txt'), 'utf8').split(/\\n+/).filter((l) => l && l[0] !== '#');
+    fs.appendFileSync('calls.txt', cmd + ' ');
+    if (cmd === 'feature_extractor') fs.copyFileSync('matched.db', arg('--database_path'));
+    else if (cmd === 'global_mapper') {
+      const { DatabaseSync } = require('node:sqlite'), d = new DatabaseSync(arg('--database_path'), { readOnly: true });
+      const twins = d.prepare('select count(*) n from two_view_geometries where config = 9').get().n, again = fs.readFileSync('calls.txt', 'utf8').split(cmd).length > 2;
+      const from = !again && fs.existsSync('first') ? 'first' : twins > 20 && fs.existsSync('bent') ? 'bent' : 'solved';
+      if (!fs.existsSync(from)) process.exit(1);
+      fs.mkdirSync(path.join(out, '0'), { recursive: true });
+      copy(from, path.join(out, '0'));
+    } else if (cmd === 'model_analyzer') console.log('Registered images: ' + photos(arg('--path')).length + '\\nPoints: 5000\\nObservations: 40000\\nMean reprojection error: 0.7px');
+    else if (out) {
+      copy(arg('--input_path'), out);
+      const gone = cmd === 'image_deleter' ? fs.readFileSync(arg('--image_names_path'), 'utf8').split('\\n').filter(Boolean) : [];
+      fs.writeFileSync(path.join(out, 'images.txt'), photos(out).filter((l) => !gone.some((n) => l.endsWith(n))).map((l) => l + '\\n\\n').join(''));
+    }`);
+  for (const cmd of ['feature_extractor', 'exhaustive_matcher', 'global_mapper', 'model_aligner', 'model_analyzer', 'image_deleter', 'point_triangulator', 'bundle_adjuster', 'image_filterer', 'point_filtering']) writeFileSync(join(bin, cmd), "require('./tool.cjs');\n");
+  const here = process.cwd();
+  const solve = async (sub, db, phone, models) => {
+    for (const f of ['first', 'solved', 'bent', 'calls.txt']) rmSync(join(bin, f), { recursive: true, force: true });
+    for (const [n, poses] of Object.entries(models)) if (poses) renameSync(model(`${sub}-${n}`, poses), join(bin, n));
+    copyFileSync(db.file, join(bin, 'matched.db'));
+    const said = [], work = join(root, sub), posed = { modelDir: model(`${sub}-ar`, phone.map((f) => f.pose)), frames: phone, hold: false };
+    process.chdir(bin);
+    try {
+      const r = await reconstruct({ colmap: process.execPath, imagesDir: images, work, camera: { model: 'PINHOLE', params: LENS.join(','), single: true }, posed, align: phone, matcher: 'auto', progress: () => {}, say: (s) => said.push(s), token: {}, log: join(work, 'job.log') });
+      return { mode: r.mode, photos: r.stats.images, inPlace: r.stats.inPlace, said: said.join('\n'), solves: readFileSync('calls.txt', 'utf8').split(' ').filter((l) => l === 'global_mapper' || l === 'point_triangulator').length, matches: left(join(work, 'database.db')) };
+    } finally {
+      process.chdir(here);
+    }
+  };
+  const results = await (async () => {
+    // Look-alike ends: solved from the photos once they're out (with them in, the solve would fold).
+    const twins = await solve('a', ends, straight, { solved: taken, bent });
+    assert.deepEqual([twins.mode, twins.photos, twins.inPlace, twins.solves], ['sfm-ar', N, 1, 1], twins.said);
+    assert.match(twins.said, /look-alike spots/);
+    // The phone slid 3 m: real matches were ruled out on its word. They're put back, and the solve fits them too.
+    const slid = await solve('b', plain, slide(3, 69), { solved: taken });
+    assert.deepEqual([slid.mode, slid.photos, slid.inPlace, slid.solves, slid.matches], ['sfm-ar', N, 1, 1, { 2: plain.real }], slid.said);
+    assert.match(slid.said, /look-alike spots/);
+    assert.match(slid.said, /Around 007\d\.jpg the phone's own tracking slid by \d\.\d m/);
+    // Without them nothing held the end of the way back in place, and it came out a fifth too short: solved once more.
+    const short = taken.map((m, i) => (i < 72 ? m : m.map((v, k) => (k > 11 && k < 15 ? taken[71][k] + 0.8 * (v - taken[71][k]) : v))));
+    const loose = await solve('b2', plain, slide(3, 69), { first: short, solved: taken });
+    assert.deepEqual([loose.mode, loose.photos, loose.inPlace, loose.solves, loose.matches], ['sfm-ar', N, 1, 2, { 2: plain.real }], loose.said);
+    assert.match(loose.said, /\(100%\) are where [^]*Sorted the matches again \(\d+ pairs back in\)/);
+    // A slide of 1.6 m had ruled out none: the first solve stands.
+    const less = await solve('c', plain, slide(1.6), { solved: taken });
+    assert.deepEqual([less.mode, less.photos, less.inPlace, less.solves, less.matches], ['sfm-ar', N, 1, 1, { 2: plain.real }], less.said);
+    // Two posters that look the same, 2.4 m apart: half of their matches are let through at first. The solve is torn,
+    // and a stricter sorting mends it.
+    const wall = world('posters', [[4, 5.8, 6.4]]), posters = await solve('d', wall, straight, { solved: taken, bent: taken.map((m, i) => (i < 60 ? m : moved(m, 2.4))) });
+    assert.deepEqual([posters.mode, posters.photos, posters.inPlace, posters.solves], ['sfm-ar', N, 1, 2], posters.said);
+    const { 2: kept, 9: missed = 0 } = posters.matches;
+    assert.ok(wall.twins > 200 && missed <= 20 && kept > 0.99 * wall.real, `${missed} of ${wall.twins} look-alikes left, ${kept} of ${wall.real} real pairs`);
+    assert.match(posters.said, /From 006\d\.jpg on, it parts from the phone's path by 2\.\d m\.\nSorted the matches again \(\d+ more left out\)/);
+    // The photos don't hold together by themselves: from the phone's positions instead, which place them all. (Without
+    // drift here: the stand-in doesn't adjust anything.)
+    const exact = phonePath().map((f, i) => ({ ...f, pose: taken[i] }));
+    const some = await solve('e', plain, exact, { solved: taken.map((m, i) => (i < 50 ? m : null)) });
+    assert.deepEqual([some.mode, some.photos, some.solves], ['ar-poses', N, 3], some.said);
+    assert.match(some.said, /Using the solve that started from the phone's AR positions/);
+    const none = await solve('f', plain, exact, {});
+    assert.deepEqual([none.mode, none.photos], ['ar-poses', N], none.said);
+    assert.match(none.said, /from the photos didn't work/);
+    // A photo in a wrong place is left out of what the splat is trained on.
+    const stray = await solve('g', plain, straight, { solved: taken.map((m, i) => (i === 20 ? moved(m, 0.3, 0.5) : m)) });
+    assert.deepEqual([stray.mode, stray.photos, stray.inPlace], ['sfm-ar', N - 1, (N - 1) / N], stray.said);
+    assert.match(stray.said, /Left out 1 photo that landed in a wrong place \(0021\.jpg\)/);
+  })();
+  passed++;
+  console.log('  ok camera solve: from the photos, held against the phone; where they part ways, the photos taken there say which is wrong; the phone\'s positions as the other way');
+})();
+test('station: a scan with photos taken sideways: one exact lens for each way it was held', () => {
+  const up = { fx: 1374.2, fy: 1374.2, cx: 430, cy: 960, w: 860, h: 1920 }, side = { fx: 1374.2, fy: 1374.2, cx: 960, cy: 430, w: 1920, h: 860 };
+  const frames = (list) => list.map((intrinsics, i) => ({ file: `images/${String(i + 1).padStart(4, '0')}.jpg`, intrinsics }));
+  const two = scanLenses(frames([side, side, up, { ...side, fx: 1374.9 }]));
+  assert.deepEqual(two.map((g) => [g.names, g.camera]), [
+    [['0001.jpg', '0002.jpg', '0004.jpg'], { model: 'PINHOLE', params: '1374.2000,1374.2000,960.0000,430.0000', single: true }],
+    [['0003.jpg'], { model: 'PINHOLE', params: '1374.2000,1374.2000,430.0000,960.0000', single: true }],
+  ]);
+  assert.equal(scanLenses(frames([up, null])), null, 'a photo without a lens: COLMAP works it out, as before');
+  assert.equal(scanLenses(frames(Array.from({ length: 20 }, (_, i) => ({ ...up, fx: 1000 + 40 * i })))), null, 'a lens of its own for every photo: nothing to group');
+});
+
 const { solveKey, saveSolve, savedSolve } = await import('../station/lib/pipeline.mjs');
 await (async () => {
   // Processing a capture again uses the camera solve its last run left, when nothing it was made from changed.
@@ -2841,7 +3217,28 @@ await (async () => {
   console.log('  ok camera solve: kept for the next run of the same capture and settings, and only then');
 })();
 
-const { keptShare } = await import('../station/lib/pipeline.mjs');
+const { keptShare, libraryFolder } = await import('../station/lib/pipeline.mjs');
+test('station: same-minute imports have separate scenes and keep their own share links on retries', () => {
+  const library = mkdtempSync(join(tmpdir(), 'same-minute-'));
+  const cfg = { dirs: { library } };
+  const a = { id: 'a', building: 'Library', room: 'Lobby', created: new Date(2026, 11, 12, 12, 30, 5).getTime() };
+  const b = { ...a, id: 'b', created: a.created + 12000 };
+  const first = libraryFolder(cfg, a);
+  assert.equal(first, join(library, 'Library', 'Lobby', '2026-12-12_1230'));
+  writeFileSync(join(first, 'info.json'), JSON.stringify({ jobId: a.id, published: { name: 'link-a' } }));
+  const second = libraryFolder(cfg, b);
+  assert.notEqual(first, second);
+  assert.equal(keptShare(second), null);
+  writeFileSync(join(second, 'info.json'), JSON.stringify({ jobId: b.id, published: { name: 'link-b' } }));
+  assert.equal(keptShare(libraryFolder(cfg, a)).name, 'link-a');
+  assert.equal(keptShare(libraryFolder(cfg, b)).name, 'link-b');
+  writeFileSync(join(first, 'info.json'), '{');
+  const third = libraryFolder(cfg, { ...a, id: 'c' });
+  assert.ok(third !== first && third !== second, 'preserve a folder when ownership is unclear');
+  rmSync(first, { recursive: true });
+  assert.equal(libraryFolder(cfg, b), second, 'a retry keeps its own folder even when an earlier slot becomes free');
+  assert.equal(libraryFolder(cfg, { ...a, building: '..', room: '.' }), join(library, 'Unknown', 'Unknown', '2026-12-12_1230'));
+});
 (() => {
   // A shared splat processed again stays shared under the same link: the new info.json keeps Share's note.
   // (Outside stairs lost its note this way, and Share would have put a second copy on the site.)
@@ -4094,7 +4491,7 @@ await (async () => {
 await (async () => {
   // The club site's copies: SPZ (what Spark reads, about half the bytes of .splat), of the splats that look biggest from
   // where the photos were taken. With the biggest ones instead, Outside stairs lost the lettering on its bins (Dec 2026).
-  const { splatLod, readSpz, nearestDistance, quatOf } = await import('../station/lib/splatlod.mjs');
+  const { splatLod, readSpz, readSplat, nearestDistance, quatOf } = await import('../station/lib/splatlod.mjs');
   // The nearest photo, by k-d tree: the same as looking at every one.
   let seed = 7;
   const rnd = () => ((seed = (seed * 16807) % 2147483647) / 2147483647) * 20 - 10;
@@ -4150,6 +4547,48 @@ await (async () => {
   const t = readSpz(readFileSync(out)).splats[0];
   near([t.x, t.y, t.z], [10, 0, 0], 1e-3);
   near(t.rot, quatOf(R), 0.01, 'its turn with it');
+  // Equal scores used to drop the whole cutoff bin, including every row of a uniformly sized scene.
+  const select = async (opacities, max, ext) => {
+    const dest = join(dir, 'selection.' + ext);
+    writeFileSync(ply, plyOf(opacities.map((a, x) => [x, 0, 0, 1, 0, 0, logit(a), -2, -3, -4, 1, 0, 0, 0])));
+    const result = await splatLod({ ply, out: dest, max, inside: (x) => x < 10 });
+    const bytes = readFileSync(dest), decoded = ext === 'spz' ? readSpz(bytes).splats : readSplat(bytes);
+    assert.equal(result.kept, decoded.length);
+    return decoded.map((s) => s.x);
+  };
+  for (const ext of ['splat', 'spz']) {
+    assert.deepEqual(await select([0.8, 0.8, 0.8], 2, ext), [0, 2], 'spread ties across the file');
+    // Keep the two higher scores (even a tiny difference counts), and two of six ties, in file order.
+    const scores = [0.01, 0.8, 0.8, 0.8, 0.8, 0.8, 0.8, 0.88, 0.80001, 0.5, 0.99];
+    assert.deepEqual(await select(scores, 4, ext), [2, 5, 7, 8], 'exact selection after opacity and area filters');
+    assert.deepEqual(await select(scores, 20, ext), [1, 2, 3, 4, 5, 6, 7, 8, 9], 'never backfill from filtered rows');
+    assert.deepEqual(await select(scores, 0, ext), [], 'zero budget');
+  }
+
+  // SPZ v2 drops w. Near a half-turn, check the three ellipsoid axes since flipping two signs
+  // leaves exactly the same shape. Cover the x, y and z choices, with different signs and scales.
+  const turns = [[0.02, 0.9, -0.35, 0.2], [-0.01, 0.23, -0.8, 0.51], [0, -0.34, 0.17, 0.9]];
+  const axes = (q) => {
+    const len = Math.hypot(...q), [w, x, y, z] = q.map((v) => v / len);
+    return [
+      [1 - 2 * (y * y + z * z), 2 * (x * y + w * z), 2 * (x * z - w * y)],
+      [2 * (x * y - w * z), 1 - 2 * (x * x + z * z), 2 * (y * z + w * x)],
+      [2 * (x * z + w * y), 2 * (y * z - w * x), 1 - 2 * (x * x + y * y)],
+    ];
+  };
+  writeFileSync(ply, plyOf(turns.map((q, i) => [i, 0, 0, 1, 0, 0, logit(0.8), -2, -4, -6, ...q])));
+  await splatLod({ ply, out, max: turns.length });
+  const rotated = readSpz(readFileSync(out)).splats;
+  assert.equal(rotated.length, turns.length);
+  rotated.forEach(({ rot, scale }, i) => {
+    near(scale.map(Math.log), [-2, -4, -6], 1e-6, 'same scale on each axis');
+    const wanted = axes(turns[i]);
+    axes(rot).forEach((axis, j) => {
+      const dot = axis.reduce((s, v, k) => s + v * wanted[j][k], 0);
+      assert.ok(Math.abs(dot) > Math.cos(1.7 * Math.PI / 180), 'ellipsoid axis within 1.7 degrees');
+    });
+  });
+
   rmSync(dir, { recursive: true, force: true });
   passed++;
   console.log('  ok club site copies: SPZ (version 2, gzipped), the splats that look biggest from the nearest photo (k-d tree), levelled like the .splat ones');

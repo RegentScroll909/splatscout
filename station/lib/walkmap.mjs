@@ -8,7 +8,7 @@
 import { openSync, readSync, closeSync, statSync, existsSync, readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { readHeader } from './crop.mjs';
-import { eachLine } from './colmapmodel.mjs';
+import { imagePoses, keptCameras } from './colmapmodel.mjs';
 import { NOTHING, FLOOR, BLOCK, encodeCells } from '../web/walk.js';
 
 // 3: the floor can be the layer under most of the phone's path rather than the densest (shiny floors).
@@ -35,50 +35,10 @@ const median = (a) => {
   return s.length ? s[s.length >> 1] : 0;
 };
 
-function camFrom(name, qw, qx, qy, qz, tx, ty, tz) {
-  const R = [
-    [1 - 2 * (qy * qy + qz * qz), 2 * (qx * qy - qz * qw), 2 * (qx * qz + qy * qw)],
-    [2 * (qx * qy + qz * qw), 1 - 2 * (qx * qx + qz * qz), 2 * (qy * qz - qx * qw)],
-    [2 * (qx * qz - qy * qw), 2 * (qy * qz + qx * qw), 1 - 2 * (qx * qx + qy * qy)],
-  ];
-  return { name, C: [0, 1, 2].map((j) => -(R[0][j] * tx + R[1][j] * ty + R[2][j] * tz)), fwd: R[2] };
-}
-
-/** Camera centres and viewing directions from a COLMAP model folder (text or binary), by photo name. */
+/** Camera centres and viewing directions from a COLMAP model folder, by photo name. */
 export function readCameras(modelDir) {
-  const out = [];
-  const txt = join(modelDir, 'images.txt'), bin = join(modelDir, 'images.bin');
-  if (existsSync(txt)) {
-    // Two lines per image; the second (its 2-D points) may be empty, so only comments are dropped. Read line by
-    // line: a big scan's images.txt is longer than the longest string Node can make.
-    let header = true;
-    eachLine(txt, (l) => {
-      if (l.startsWith('#')) return;
-      if (!header) {
-        header = true;
-        return;
-      }
-      header = false;
-      const p = l.trim().split(/\s+/);
-      if (p.length >= 10) out.push(camFrom(p[9], ...p.slice(1, 8).map(Number)));
-    });
-  } else if (existsSync(bin)) {
-    const b = readFileSync(bin);
-    let o = 8;
-    const n = Number(b.readBigUInt64LE(0));
-    for (let i = 0; i < n && o < b.length; i++) {
-      o += 4; // image id
-      const q = [];
-      for (let k = 0; k < 7; k++, o += 8) q.push(b.readDoubleLE(o));
-      o += 4; // camera id
-      const end = b.indexOf(0, o);
-      const name = b.toString('utf8', o, end);
-      o = end + 1;
-      o += 8 + Number(b.readBigUInt64LE(o)) * 24; // 2-D points
-      out.push(camFrom(name, ...q));
-    }
-  }
-  return out.sort((a, b) => (a.name < b.name ? -1 : 1));
+  return Array.from(imagePoses(modelDir), ({ name, C, fwd }) => ({ name, C, fwd }))
+    .sort((a, b) => a.name < b.name ? -1 : a.name > b.name ? 1 : 0);
 }
 
 /** Row-major rotation taking `up` to +y (the walk frame). */
@@ -136,7 +96,8 @@ async function readSplats(plyFile, R) {
     // A few huge flat splats shouldn't outweigh a whole floor.
     const cap = n ? percentile(L.subarray(0, n), 1, 0, 0.99) : 0;
     for (let i = 0; i < n; i++) L[i] = Math.min(L[i], cap);
-    return { n, P, A, S, Q, L, V, total: count };
+    // Percentiles must see only retained positions. The unused tail is full of zeroes.
+    return { n, P: P.subarray(0, n * 3), A, S, Q, L, V, total: count };
   } finally {
     closeSync(fd);
   }
@@ -344,6 +305,7 @@ export async function buildWalkMap(plyFile, { cams = [], up = [0, 1, 0], metric 
   if (!cams.length) throw new Error('No camera path to find the floor from');
   const R = upRotation(up);
   const sp = await readSplats(plyFile, R);
+  if (!sp.n) throw new Error('No visible splats to find the floor from');
   let C = strayless(cams.map((c) => ({ C: mul(R, c.C), fwd: mul(R, c.fwd) })));
   let bx0 = Infinity, bx1 = -Infinity, bz0 = Infinity, bz1 = -Infinity;
   for (const { C: p } of C) {
@@ -356,9 +318,11 @@ export async function buildWalkMap(plyFile, { cams = [], up = [0, 1, 0], metric 
   // camera was held camHeight above it.
   let k = 1;
   if (!metric) {
-    const pad = Math.max(bx1 - bx0, bz1 - bz0) * 0.25;
-    const near = (x, z) => x > bx0 - pad && x < bx1 + pad && z > bz0 - pad && z < bz1 + pad;
     const span = camY - percentile(sp.P, 3, 1, 0.01);
+    // A stationary camera, or just the start view, gives a zero-width path. Estimate the
+    // search radius from the vertical extent below it in the same unscaled coordinates.
+    const pad = Math.max(bx1 - bx0, bz1 - bz0) * 0.25 || span;
+    const near = (x, z) => x > bx0 - pad && x < bx1 + pad && z > bz0 - pad && z < bz1 + pad;
     const f = span > 0 && densestLayer(sp, camY - span * 1.15, camY - span * 0.15, span / 300, near);
     if (!f) throw new Error('Could not find a floor below the camera path');
     k = camHeight / (camY - f.y);
@@ -574,18 +538,21 @@ export function spaceOf(cells, W, H, starts) {
 
 /**
  * What a walk map needs for one splat: the phone's path, up direction, scale and scan outline,
- * from the job folder when it still exists (else just the viewer's start view).
- * @param {object} o {jobDir, mode, view, up, pano, areas} — `up` is the viewer's current up (it can be
+ * from the training model, the camera path saved beside the splat, or just the viewer's start view.
+ * @param {object} o {jobDir, folder, mode, view, up, pano, areas} — `up` is the viewer's current up (it can be
  *   flipped); `pano` marks 360 video, filmed with the camera on a stick above head height; `areas` is
  *   the outline the splat was last cropped to, when someone changed it in the viewer
  */
-export function walkInputs({ jobDir = null, mode = null, view = null, up = null, pano = false, areas = null }) {
+export function walkInputs({ jobDir = null, folder = null, mode = null, view = null, up = null, pano = false, areas = null }) {
   const ar = /^(ar-poses|sfm-ar)$/.test(mode || '');
   let cams = [];
-  for (const d of jobDir ? [join(jobDir, 'colmap', 'final_txt'), join(jobDir, 'train', 'sparse', '0')] : []) {
-    if (existsSync(d)) cams = readCameras(d);
+  for (const d of jobDir ? [join(jobDir, 'train', 'sparse', '0'), join(jobDir, 'colmap', 'final_txt')] : []) {
+    try {
+      cams = readCameras(d);
+    } catch {} // A job interrupted while being rebuilt can leave a partial model.
     if (cams.length) break;
   }
+  if (!cams.length) cams = keptCameras(folder);
   if (!cams.length && view && view.position && view.lookAt) {
     const f = view.lookAt.map((v, i) => v - view.position[i]);
     const n = Math.hypot(...f) || 1;

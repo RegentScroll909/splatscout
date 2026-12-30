@@ -242,6 +242,8 @@ Building_Room_YYYYMMDD/
   `capture.device.depthRough` is how rough the phone's depth turned out to be: its error in metres at 1 m, growing
   with the square of the distance.
 
+- Keep the `poses/` and `images/` folders together when using `poses/transforms.json`. Its photo paths start
+  with `../images/`, relative to the JSON file. The paths in `splatscout.json` start at the capture folder.
 - The photos are already sharp, well-spaced keyframes, so skip any "extract frames from video" step. Treat them as a
   single camera (`--ImageReader.single_camera 1` in COLMAP).
 - If your pipeline only takes video:
@@ -261,8 +263,8 @@ finished Gaussian splats:
 
 ```
 SplatScout ZIP  ─┐                        ┌─ COLMAP 4 (GPU SIFT + matching)
-phone/360 video ─┼─► inbox / upload / USB ─┤   • AR poses → triangulate + bundle-adjust (fast, robust)
-                 │                        │   • no poses → global SfM, moved into the AR frame when the phone had poses
+phone/360 video ─┼─► inbox / upload / USB ─┤   • cameras solved from the photos (global SfM)
+                 │                        │   • a scan's AR poses give size and level, and check every photo's place
                  │                        └─ Brush (trains the splat on the GPU) ─► library/<Building>/<Room>/<date>/scene.ply
 ```
 
@@ -430,6 +432,9 @@ taught SplatStation:
   they were: the solve took 15 of that scan's 31 minutes each time. Tick **Solve cameras again** to redo it.
   Videos are always solved again (their frames are picked afresh). The note is `colmap/solve.json` in the job folder,
   and the model is read back and compared before it's trusted.
+- **Photos with a gap in tracking can still train the splat.** For large scans where Station picks pairs
+  from AR poses, a photo without a position gets matches to nearby photos in capture order and to the
+  closest tracked photos before and after the gap. COLMAP can then place it if the views overlap.
 - **The PC stays awake while there's work.** Windows goes to sleep on its idle timer whatever the PC is doing (it
   did, 12 minutes into a job, and the job stood still until someone came back). SplatStation now asks Windows to
   stay awake while a job runs or waits in the queue, and lets go when the queue is empty or SplatStation is
@@ -439,35 +444,51 @@ taught SplatStation:
   from the last run's files, and a run with fewer steps could hand back the old run's bigger splat. When Brush
   goes quiet for three minutes the bar says so; after fifteen the run is ended with an error that says the GPU
   probably stopped responding, rather than sitting at "0 s left" all night. Once a run finishes, only its final
-  snapshot is kept in the job folder (the others were up to 3 GB a job).
+  snapshot is kept in the job folder (the others were up to 3 GB a job). Station checks that Brush wrote a
+  new file at the requested final step and that it contains the declared vertices before replacing the library splat.
 - **COLMAP's matcher is sent on when it stops by chance.** COLMAP 4.2 now and then ends on one of its own checks
   while verifying a pair (`Check failed: cam_rays1_with_jac.size() >= kMinNumSamples`); the same photos pass the
   next time. The pairs already matched are in its database and aren't matched again, so SplatStation tries up to
   three times and the job carries on.
-- **A solve whose laps came apart is solved again from the photos.** Starting from the phone's AR positions,
-  a solve can look perfect (all photos placed, half a pixel of error) and still be wrong: tracking drifts a few
-  centimetres and a degree or two between laps, COLMAP can't join one lap's view of a wall to another's, and each
-  lap gets its own copy of the room. The splat trained on it shows them all at once, doubled and smeared, even from
-  where its own photos were taken ("Tezt7", Nov 2026). SplatStation now checks every AR-pose solve against
-  COLMAP's own matches: of the matches between photos taken minutes apart that show the same things, how many
-  became the same 3-D point (`matchAgreement` in `station/lib/colmap.mjs`). Below 0.3 times the rate for photos
-  taken together, it solves the cameras again from the photos (global mapper), lines that up with the AR positions
-  (metres, level floor, the scan outline), and uses it if it places about as many photos and agrees with itself.
-  On the club's solves so far: Tezt7 1.4% against 55% (re-solved from the photos: all 409 placed, 95% against
-  93%), Left wing low 5.5% against 39% (re-solved: 627 of 629 placed, 91% of the far-apart matches shared); C42
-  (36% / 51%), Next to stair exit (24% / 64%) and Snall (56% / 77%) are left as they were.
-  The re-solve took 10 minutes on Tezt7's 409 photos, on top of the first solve. The job's messages say when it
-  happens and what it found.
-  A solve can also come apart for a few minutes only, which the whole capture's average hides. In "Shake smart"
-  (Dec 2026, 1,315 photos), tracking drifted during three minutes of close-ups. The whole capture still came to
-  0.37 times the rate for photos taken together, but photos 0401–0500 shared almost none of their matches with
-  photos taken minutes before or after them, and the splat showed its poster's text twice. So SplatStation also
-  checks each stretch of 100 photos (starting every 50), and a stretch below 0.25 times that rate is solved again
-  the same way. Weakest stretches of the club's AR-pose solves: Shake smart 0.00, Outside stairs 0.09 and Next to
-  stair exit 0.13 came apart; H Wing 0.57, C42 0.60 and Fancy room 0.73 held. Solved again from its photos (20
-  minutes on this PC's CPU alone), Shake smart placed all 1,315 photos, lined up with the AR positions to 7 cm on
-  average, and its weakest stretch came to 0.98; the poster wall's points, two sheets 2 cm apart before, became one.
-  Every AR-pose solve's figures go into the job's log (`job.log`, "Match agreement").
+- **A scan's cameras are solved from its photos, and checked against the phone.** AR tracking is good to a few
+  centimetres over a few seconds, but it drifts between laps. Until Dec 2026 a scan's solve started from the AR
+  positions and kept some of that drift: it could look perfect on its numbers (all photos placed, half a pixel of
+  error) while each lap had its own copy of the room, and the splat showed them all at once, doubled and smeared
+  ("Tezt7", Nov 2026). Now COLMAP's global mapper solves the cameras from the photos alone, and the phone is the
+  witness (`solveScan` in `station/lib/colmap.mjs`, and `station/lib/solvecheck.mjs`):
+  - Before the solve, matches between photos that, by the phone, can't have seen the same thing are left out. The two
+    ends of "Lobby" look alike: over half of its matched pairs were false, and with them in, the solve folded the
+    room onto itself and came out five times too big.
+  - The solve is moved into the phone's coordinates (metres, level floor, the scan outline), and every photo is
+    checked. Its matches have to fit within 1.5 px, and it has to be where the photos taken just before or just after
+    it put it. Photos that landed in a wrong place are left out of the training.
+  - Where the solve and the phone part ways (by over a metre, or 20°), the photos taken around that moment decide. If
+    their matches fit together, the phone slid or leapt: matches ruled out on its word go back in, and the solve has
+    to fit those too. If they don't, the solve is torn there: the matches are sorted more strictly, and the photos
+    solved once more.
+  - With fewer than 95% of its photos in place, a scan is also solved starting from the AR positions, as before (the
+    better way when the photos don't hold together by themselves: plain walls, gaps in overlap). The solve with more
+    photos in place is used.
+
+  On the club's 16 scans of autumn 2026, 98–100% of the photos came out in place, and none needed the AR positions as
+  a start. Started from them, it was 34% (Tezt7), 35% (TestfibL), 55% (Left wing low), 73% (Jfbbch), 86% (Shake
+  smart), 89% (Lobby) and 90–100% for the rest. The solve took 1 to 7 minutes for up to 630 photos and 13 to 33 for
+  980 to 1,400, with two or three running at once on this PC's CPU (alone, H Wing's 979 photos took 9 instead of 13).
+  Starting from the AR positions was quicker (up to 5 minutes, and 3 to 14 for the big ones), but a solve that came
+  apart then had to be done again from the photos (51 minutes more for "Outside stairs"). The job's messages say what
+  was found, and `job.log` has the details ("Solve from the photos").
+
+  It shows in the finished splat. "Lobby", trained both ways on Standard with the same 35 photos held back, scored
+  28.6 dB with the new cameras against 26.6 started from the AR positions, with 13% fewer splats (28.7 against 27.2 on
+  the 29 of those photos that were in place both ways, and closer to the photo's fine detail in all 29). Started from
+  the AR positions, 46 of its 409 photos were out of place, 27 of them in one stretch by up to 64 cm, and the chairs,
+  doors and signs there came out doubled or smeared. Of the scans whose cameras had stayed as started from the AR
+  positions, it had the largest share of photos out of place: expect less from the others.
+- **Old captures made of single club photos** still start from the AR positions. Their solve is held against COLMAP's
+  own matches: of the matches between photos taken minutes apart that show the same things, how many became the same
+  3-D point (`matchAgreement`). Below 0.3 times the rate for photos taken together, or 0.25 times it for one stretch of
+  100 photos, the cameras are solved again from the photos. That solve is used if it places about as many photos and
+  agrees with itself (at least 30 far-apart pairs, and a usable comparison with photos taken together).
 - **If the PC itself stops** (it has, during training, right after Windows logged an NVIDIA driver error): the job
   shows as *interrupted* when SplatStation next starts, and a retry starts at training. Its `job.log` has a line
   every 15 s with the GPU's load, memory in use, temperature and power draw, so the log shows what the GPU was
@@ -477,7 +498,10 @@ taught SplatStation:
 **Output:** `%USERPROFILE%\SplatStation\library\<Building>\<Room>\<date>\` contains `scene.ply` (standard 3DGS
 format, works in SuperSplat, Postshot, Unity/Unreal plugins and the web viewers), `info.json` (photos, camera-solve
 quality, training stats, capture grade, measured quality) and `thumb.jpg`. Click **View** for the built-in viewer,
-or **Edit in SuperSplat** to crop and clean floaters.
+or **Edit in SuperSplat** to crop and clean floaters. If several jobs for one room arrive in the same minute,
+Station numbers their folders (`-2`, `-3`, …). Processing a job again keeps its own folder and share link.
+The viewer and walk map read the training model directly. Station only asks COLMAP for a separate text
+copy if it cannot read the model for the start view.
 
 **How the splats are drawn.** SplatStation's viewer, the building view and the club site's view page draw splats
 with [Spark](https://sparkjs.dev) 2.4, World Labs' splat renderer for three.js, loaded from jsDelivr. Until November
@@ -540,6 +564,10 @@ frame, or against photos trained on, miss this.
 Speed: on an RTX 5080 at 3840 × 1960 a frame takes about 7 ms (5 before). On the small AMD graphics in this PC's
 processor, walking in the H Wing scan went from about 15 to 20 frames a second standing still, and from 13 to 15 while
 turning. The Pixel hasn't been timed yet.
+
+The SPZ writer also reduces rotation rounding errors by flipping pairs of local axes before compression.
+That preserves each ellipsoid and keeps the quaternion component omitted by SPZ safely away from zero.
+This affects future exports. Existing shared files benefit from the viewer changes when the site is deployed.
 
 No renderer can add detail the photos never had. The phone's AR camera frames are 1920 × 860, so from 2–4 m a pixel
 covers 2–3 mm of wall, and small print isn't legible even in the photos. For a sign that matters, use **Close-up** in
@@ -651,7 +679,8 @@ works this out from the splat itself: it finds the floor below where the phone w
 knee and head height as walls and furniture, and keeps you where it saw floor and inside the scan area. Plain
 white walls are often too faint to block on their own, but the scanned floor stops at them, so they hold you in
 too. The map is saved next to the splat (`scene.walk.json`) the first time it's needed. Splats from a video have
-no real-world size, so their walking height assumes the phone was held 1.5 m up.
+no real-world size, so their walking height assumes the phone was held 1.5 m up. If you remove a job from
+History, Station can rebuild the walk map from the camera path saved beside the splat in `scene.cameras.json`.
 
 **360° video: the quickest capture.** A 360 camera (Insta360, Ricoh Theta, GoPro Max and the like) films every
 direction at once, so one slow walk through a room or down a hallway, a minute or two, can stand in for a guided
@@ -679,10 +708,11 @@ The original captures stay as they are. 360° videos can't be merged yet.
 **Scans in parts (2.7).** A scan whose tracking was lost on the phone arrives in parts, each in its own AR
 coordinates. The part with the most photos sets the coordinates (metres, level floor), as one capture would.
 COLMAP matches photos within each part and across them (every photo against every other where one part ends and
-the next begins, when the scan is too big to match everything). Once a few of another part's photos are placed,
-they say where the whole part sits, so all its photos go in where its own AR poses put them, plain walls
-included; a photo COLMAP had matched to a look-alike spot far from there goes back to its AR pose. Rounds of
-registration and triangulation place the rest, then one adjustment refines it all. The crop uses the main
+the next begins, when the scan is too big to match everything), and solves the cameras of all parts together from the
+photos. If that falls short, it starts from the AR positions and joins the parts one by one: once a few of another
+part's photos are placed, they say where the whole part sits, so all its photos go in where its own AR poses put
+them, plain walls included; a photo COLMAP had matched to a look-alike spot far from there goes back to its AR pose.
+Rounds of registration and triangulation place the rest, then one adjustment refines it all. The crop uses the main
 part's outline, and any outline marked in another part is moved in by where that part's photos ended up. The job
 log says how much of each part was joined.
 
@@ -697,7 +727,8 @@ log says how much of each part was joined.
 ## 4. What was tested, and what still needs your Pixel
 
 Tested on this PC:
-- **Core checks**: `npm run check` (88 checks): sensor/screen orientation maths, projection, angular
+- **Core checks** run with `npm run check`. When FFmpeg and FFprobe are available, the checks also cover
+  video with gaps between frames. The main suite covers sensor/screen orientation maths, projection, angular
   velocity, sharpness and texture detection, image-motion tracking, coverage counting, free-space carving of
   depth noise, the flying-pixel depth filter, scan bounds, guide paths and pass completion, never sending you
   backwards, completing and skipping spots, re-alignment (any heading, rejecting look-alike rooms and plain
@@ -739,8 +770,10 @@ Tested on this PC:
   (training progress read from Brush's own lines, a job processed again showing and returning its own run and not
   the last run's snapshots, a silent run said and ended, COLMAP's matcher sent on after it stops by chance, the
   camera solve kept for the next run of the same capture and settings only, a job list that survives a stop
-  mid-write, and the PC held awake while there's work), an AR-pose solve whose laps, or one stretch of photos, came
-  apart found from COLMAP's own matches, sharing a splat (an SPZ copy of the splats that look biggest from the
+  mid-write, and the PC held awake while there's work), a scan's cameras solved from its photos and held against the
+  phone (made-up hallway, stand-in for COLMAP: look-alike spots, a phone that slid or leapt, a torn or folded solve,
+  the AR positions as the other way), an AR-pose solve whose laps, or one stretch of photos, came apart found from
+  COLMAP's own matches, sharing a splat (an SPZ copy of the splats that look biggest from the
   nearest photo, committed alone and pushed, by the git in its install folder when PATH has none; refused when it
   would push other work or GitHub has moved on), and the scan archive (every capture kept by building, as a hard link
   or a checked copy, outliving its job, and named on the Club page as this PC's copy of the scan). The club checks

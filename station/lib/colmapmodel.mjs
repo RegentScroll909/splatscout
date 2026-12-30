@@ -2,7 +2,7 @@
 // needed): the lenses, where each photo was taken and which way it looked, and the reconstructed points. Then
 // thinning the points out for a browser. Used by the building view (station/lib/placement.mjs).
 
-import { openSync, readSync, closeSync, fstatSync, existsSync } from 'node:fs';
+import { openSync, readSync, closeSync, fstatSync, existsSync, readFileSync } from 'node:fs';
 import { StringDecoder } from 'node:string_decoder';
 import { join } from 'node:path';
 
@@ -15,6 +15,23 @@ export const CAMERA_MODELS = [
 const MODEL_BY_NAME = new Map(CAMERA_MODELS.map((m) => [m.name, m]));
 
 const tick = () => new Promise((r) => setImmediate(r)); // keep the station answering while a big model loads
+
+export const CAMERAS_FILE = 'scene.cameras.json';
+
+/** Recover the saved camera path in splat coordinates after the original job has been removed. */
+export function keptCameras(folder) {
+  if (!folder) return [];
+  try {
+    const { cams, rot: R = [1, 0, 0, 0, 1, 0, 0, 0, 1] } = JSON.parse(readFileSync(join(folder, CAMERAS_FILE), 'utf8'));
+    if (!Array.isArray(R) || R.length !== 9 || !R.every(Number.isFinite)) return [];
+    // placement.mjs stored levelled vectors. The transpose undoes that rotation for both position and aim.
+    const undo = (v, i) => [0, 1, 2].map((k) => R[k] * v[i] + R[k + 3] * v[i + 1] + R[k + 6] * v[i + 2]);
+    return cams.filter((v) => Array.isArray(v) && v.length >= 6 && v.slice(0, 6).every(Number.isFinite))
+      .map((v, i) => ({ name: `saved-${i}`, C: undo(v, 0), fwd: undo(v, 3) }));
+  } catch {
+    return [];
+  }
+}
 
 /** Reads a big binary file front to back through a small window, skipping what isn't needed. */
 class Reader {
@@ -150,23 +167,22 @@ function readCamerasBin(file) {
   return out;
 }
 
-async function readImagesBin(file) {
+function* readImagesBin(file) {
   // A small window: each photo's 2-D points (most of the file) are skipped, so most reads are of one header.
-  const r = new Reader(file, 1 << 14), out = [];
+  const r = new Reader(file, 1 << 14);
   try {
     const n = r.u64();
     for (let k = 0; k < n; k++) {
       const id = r.u32();
       const q = [r.f64(), r.f64(), r.f64(), r.f64()], t = [r.f64(), r.f64(), r.f64()];
       const cameraId = r.u32(), name = r.str(), n2 = r.u64();
+      if (n2 > (r.size - r.pos) / 24) throw new Error('The image observations end too soon');
       r.skip(n2 * 24); // x, y (doubles) and the 3-D point's id (uint64) of each
-      out.push(imagePose(id, q, t, cameraId, name, n2));
-      if (k % 2000 === 1999) await tick();
+      yield imagePose(id, q, t, cameraId, name, n2);
     }
   } finally {
     r.close();
   }
-  return out;
 }
 
 async function readPointsBin(file) {
@@ -242,6 +258,13 @@ function readPointsTxt(file) {
 // ------------------------------------------------------------------------------------ a whole model
 export const isModel = (dir) => !!dir && ['images.bin', 'images.txt'].some((f) => existsSync(join(dir, f)));
 
+/** Read just the photo poses, skipping the much larger 2-D observations in binary models. */
+export function* imagePoses(dir) {
+  const bin = join(dir, 'images.bin'), txt = join(dir, 'images.txt');
+  if (existsSync(bin)) yield* readImagesBin(bin);
+  else if (existsSync(txt)) yield* readImagesTxt(txt);
+}
+
 /**
  * Read a COLMAP model folder (binary when it has images.bin, else text).
  * @param {string} dir
@@ -253,7 +276,11 @@ export async function readModel(dir, { points = true } = {}) {
   const f = (name) => join(dir, `${name}.${bin ? 'bin' : 'txt'}`);
   if (!existsSync(f('images'))) throw new Error(`No COLMAP model in ${dir}`);
   const cameras = existsSync(f('cameras')) ? (bin ? readCamerasBin(f('cameras')) : readCamerasTxt(f('cameras'))) : new Map();
-  const images = bin ? await readImagesBin(f('images')) : readImagesTxt(f('images'));
+  const images = [];
+  for (const image of imagePoses(dir)) {
+    images.push(image);
+    if (images.length % 2000 === 0) await tick();
+  }
   images.sort((a, b) => (a.name < b.name ? -1 : a.name > b.name ? 1 : 0));
   let pts = null;
   if (points && existsSync(f('points3D'))) pts = bin ? await readPointsBin(f('points3D')) : readPointsTxt(f('points3D'));

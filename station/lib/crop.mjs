@@ -8,7 +8,8 @@
 // and see-through. What's removed is kept beside the splat (<name>.outside.ply), so a crop can be
 // changed or undone later without training again.
 
-import { openSync, readSync, writeSync, closeSync, renameSync, rmSync, existsSync } from 'node:fs';
+import { openSync, readSync, writeSync, closeSync, renameSync, rmSync, existsSync, copyFileSync, fstatSync } from 'node:fs';
+import { join } from 'node:path';
 import { Bounds } from '../../app/js/core/bounds.js';
 
 const SIZES = { char: 1, uchar: 1, int8: 1, uint8: 1, short: 2, ushort: 2, int16: 2, uint16: 2, int: 4, uint: 4, int32: 4, uint32: 4, float: 4, float32: 4, double: 8, float64: 8 };
@@ -20,9 +21,9 @@ export function readHeader(fd) {
   const buf = Buffer.alloc(65536);
   const n = readSync(fd, buf, 0, buf.length, 0);
   const txt = buf.subarray(0, n).toString('latin1');
-  const endIdx = txt.indexOf('end_header');
-  if (!txt.startsWith('ply') || endIdx < 0) throw new Error('Not a PLY file');
-  const dataStart = txt.indexOf('\n', endIdx) + 1;
+  const end = /^end_header\r?\n/m.exec(txt);
+  if (!txt.startsWith('ply') || !end) throw new Error('Missing or incomplete PLY header');
+  const dataStart = end.index + end[0].length;
   const lines = txt.slice(0, dataStart).split(/\r?\n/);
   if (!lines.some((l) => l.startsWith('format binary_little_endian'))) throw new Error('Only binary little-endian PLY is supported');
   let count = 0, stride = 0, inVertex = false, elements = 0;
@@ -35,11 +36,14 @@ export function readHeader(fd) {
       if (inVertex) count = +p[2];
     } else if (p[0] === 'property' && inVertex) {
       if (p[1] === 'list') throw new Error('List properties are not supported');
+      if (!Object.hasOwn(SIZES, p[1])) throw new Error(`Unsupported PLY property type: ${p[1]}`);
       off[p[2]] = stride;
-      stride += SIZES[p[1]] || 4;
+      stride += SIZES[p[1]];
     }
   }
-  if (elements !== 1 || !('x' in off)) throw new Error('Expected a single vertex element with x, y, z');
+  if (elements !== 1 || !['x', 'y', 'z'].every((k) => k in off)) throw new Error('Expected a single vertex element with x, y, z');
+  if (!Number.isSafeInteger(count) || count < 0 || !Number.isSafeInteger(count * stride)) throw new Error('Invalid PLY vertex count');
+  if (fstatSync(fd).size < dataStart + count * stride) throw new Error('Incomplete PLY file: fewer splats than its header declares');
   return { header: txt.slice(0, dataStart), dataStart, count, stride, off };
 }
 
@@ -51,22 +55,45 @@ function eachSplat(files, fn) {
   files.forEach((f, fi) => {
     for (let i = 0; i < f.count; i += per) {
       const m = Math.min(per, f.count - i);
-      readSync(f.fd, chunk, 0, m * stride, f.dataStart + i * stride);
+      if (readSync(f.fd, chunk, 0, m * stride, f.dataStart + i * stride) !== m * stride) throw new Error('Incomplete PLY file during crop');
       for (let j = 0; j < m; j++) fn(chunk, j * stride, fi, i + j);
     }
   });
 }
 
 function openAll(srcs) {
-  const files = srcs.map((f) => {
-    const fd = openSync(f, 'r');
-    return { fd, ...readHeader(fd) };
-  });
-  if (files.some((f) => f.stride !== files[0].stride || Object.keys(f.off).join() !== Object.keys(files[0].off).join())) {
+  const files = [];
+  try {
+    for (const path of srcs) {
+      const f = { fd: openSync(path, 'r') };
+      files.push(f);
+      Object.assign(f, readHeader(f.fd));
+      if (f.stride !== files[0].stride || JSON.stringify(f.off) !== JSON.stringify(files[0].off)) {
+        throw new Error('The splat files have different layouts');
+      }
+    }
+    return files;
+  } catch (e) {
     for (const f of files) closeSync(f.fd);
-    throw new Error('The splat files have different layouts');
+    throw e;
   }
-  return files;
+}
+
+/** The complete scene for a crop edit. An old outside file can survive a previous training run. */
+export function cropSources(folder, crop) {
+  const scene = join(folder, 'scene.ply'), outside = join(folder, 'scene.outside.ply');
+  if (!crop || crop.off || crop.removed === 0) return { sources: [scene], whole: true };
+  if (existsSync(outside)) return { sources: [scene, outside], whole: true };
+  if (crop.uncropped && existsSync(crop.uncropped)) return { sources: [crop.uncropped], whole: true };
+  return { sources: [scene], whole: false };
+}
+
+/** Replace a previously cropped run only once the entire new scene has been copied. */
+export function saveUncropped(src, folder) {
+  const dst = join(folder, 'scene.ply');
+  copyFileSync(src, dst + '.tmp');
+  replace(dst + '.tmp', dst);
+  rmSync(join(folder, 'scene.outside.ply'), { force: true });
 }
 
 /** Replace `dst` with `tmp`, retrying while a viewer may still be reading it (Windows locks open files). */

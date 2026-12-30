@@ -1,9 +1,10 @@
 // Gaussian splat training with Brush (WebGPU; runs on the RTX 5080 via Vulkan/DX12).
 // Input: a COLMAP dataset folder (images/ + sparse/0). Output: .ply splat files.
 
-import { existsSync, mkdirSync, readdirSync, statSync, openSync, readSync, closeSync, rmSync } from 'node:fs';
+import { existsSync, mkdirSync, readdirSync, statSync, openSync, closeSync, rmSync } from 'node:fs';
 import { join } from 'node:path';
 import { run, killTree } from './run.mjs';
+import { readHeader } from './crop.mjs';
 
 /** Measuring quality: every this-many-th photo is held back from training and the splat is scored on them. */
 export const HOLD_OUT_EVERY = 12;
@@ -180,7 +181,10 @@ export async function trainBrush(p) {
   // Progress comes from Brush's own lines and snapshots (TrainProgress). Only this run's snapshots count: a job
   // processed again still has the last run's in the folder, and they used to be taken for this run's (the bar
   // jumped to 99% at once, and a run with fewer steps handed back the old run's bigger splat as its result).
-  const t0 = Date.now(), mine = t0 - 2000;
+  const t0 = Date.now();
+  const prior = new Map(listExports(outDir).map((f) => [f.file, f.signature]));
+  const current = () => listExports(outDir).filter((f) => prior.get(f.file) !== f.signature);
+  const sizes = new Map();
   const prog = new TrainProgress({ steps, rate: p.stepsPerSec, every: refineEvery || 200, now: t0 });
   const seen = new Set();
   const said = []; // Brush's lines about the eval split and scores
@@ -189,16 +193,16 @@ export async function trainBrush(p) {
     const now = Date.now();
     if (now - lastPoll > stall.poll + 8000) prog.paused(now - lastPoll - stall.poll, now);
     lastPoll = now;
-    for (const f of listExports(outDir, mine)) {
-      if (f.size !== f.prevSize) prog.touch(now);
+    for (const f of current()) {
       if (seen.has(f.file)) continue;
-      // Only report files that have finished writing (size stable for one poll).
-      if (f.size === f.prevSize || seen.has('pending:' + f.file + ':' + f.size)) {
+      if (sizes.get(f.file) !== f.size) {
+        sizes.set(f.file, f.size);
+        prog.touch(now);
+      } else if (plyVertexCount(f.file)) {
+        // A pause in a large write can last a whole poll. Check the vertex data too.
         seen.add(f.file);
         prog.mark(f.iter, now);
         if (onExport) onExport(f.file, f.iter);
-      } else {
-        seen.add('pending:' + f.file + ':' + f.size);
       }
     }
     const e = prog.estimate(now);
@@ -241,10 +245,11 @@ export async function trainBrush(p) {
   } finally {
     clearInterval(poll);
   }
-  const exportsList = listExports(outDir, mine);
-  for (const f of exportsList) if (!seen.has(f.file) && onExport) onExport(f.file, f.iter);
-  const final = exportsList.sort((a, b) => b.iter - a.iter)[0];
-  if (!final) throw new Error('Brush finished without exporting a .ply. Check the training log.');
+  const final = current().find((f) => f.iter === steps);
+  if (!final) throw new Error(`Brush finished without exporting a new .ply for step ${steps}. Check the training log.`);
+  const splats = plyVertexCount(final.file);
+  if (!splats) throw new Error(`Brush's final .ply at step ${steps} is empty, incomplete or unreadable. Check the training log and free disk space.`);
+  if (!seen.has(final.file) && onExport) onExport(final.file, final.iter);
   // The finished splat is the one that's used from here on: the snapshots on the way to it (and an earlier
   // run's) only take up room, a few GB for a big scan. (One still open in a viewer stays; that's no failure.)
   for (const name of readdirSync(outDir)) {
@@ -256,26 +261,25 @@ export async function trainBrush(p) {
   }
   const seconds = (Date.now() - t0) / 1000;
   const ev = holdOut ? brushEval(said) : null;
-  return { ply: final.file, iter: final.iter, seconds, stepsPerSec: final.iter / seconds, splats: plyVertexCount(final.file), eval: ev ? { ...ev, every: holdOut } : null };
+  return { ply: final.file, iter: final.iter, seconds, stepsPerSec: final.iter / seconds, splats, eval: ev ? { ...ev, every: holdOut } : null };
 }
 
-/** Number of splats in a .ply (from its header). */
+/** Number of splats in a complete Brush PLY, or null while the file is incomplete. */
 export function plyVertexCount(file) {
   try {
     const fd = openSync(file, 'r');
-    const buf = Buffer.alloc(4096);
-    readSync(fd, buf, 0, 4096, 0);
-    closeSync(fd);
-    const m = /element vertex (\d+)/.exec(buf.toString('latin1'));
-    return m ? +m[1] : null;
+    try {
+      return readHeader(fd).count;
+    } finally {
+      closeSync(fd);
+    }
   } catch {
     return null;
   }
 }
 
-const sizes = new Map();
-/** The snapshots in a folder written since `since` (ms): {file, iter, size, prevSize (at the last look)}. */
-function listExports(dir, since = 0) {
+/** Snapshot signatures distinguish files left in the folder, even after an immediate retry. */
+function listExports(dir) {
   if (!existsSync(dir)) return [];
   return readdirSync(dir)
     .map((name) => {
@@ -288,10 +292,7 @@ function listExports(dir, since = 0) {
       } catch {
         return null;
       }
-      if (st.mtimeMs < since) return null; // left by an earlier run
-      const prevSize = sizes.get(file);
-      sizes.set(file, st.size);
-      return { file, iter: +m[1], size: st.size, prevSize };
+      return { file, iter: +m[1], size: st.size, signature: `${st.size}:${st.mtimeMs}:${st.ctimeMs}` };
     })
     .filter(Boolean);
 }
