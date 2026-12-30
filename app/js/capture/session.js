@@ -3,6 +3,7 @@
 
 import { analyzeImage, downsample2, FlowTracker, SharpnessReference, edgeSteepness } from '../core/analyzer.js';
 import { DirectionSphere, VoxelMap } from '../core/coverage.js';
+import { sideOnly } from '../core/facing.js';
 import { Keyframer } from '../core/keyframer.js';
 import { Coach } from '../core/coach.js';
 import { MotionWindow, Parallax3DoF, SMEARED_PX, SmearGauge, blurRisk, viewShift } from '../core/motion.js';
@@ -1666,7 +1667,8 @@ export class CaptureSession {
     if (!ov) return;
     if (this.sixdof && this.voxels.version !== this._voxVersion) {
       this._voxVersion = this.voxels.version;
-      const r = this.voxels.renderArrays();
+      // Photographed only at a slant still shows red: it needs a photo facing it (facing.js).
+      const vm = this.voxels, r = vm.renderArrays((v) => (sideOnly(vm, v) ? Math.min(1, VoxelMap.quality(v)) : VoxelMap.quality(v)));
       ov.setVoxels(r.pos, r.qual, this.voxels.size);
     }
     // After a loss the scan is hidden until the position is sure again: its return is the sign to carry on. While

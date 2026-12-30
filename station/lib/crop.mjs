@@ -139,18 +139,33 @@ export function insideAreas(boundsData, margin = CROP_MARGIN) {
  */
 export function cropPly(src, dst, boundsData, margin = CROP_MARGIN, { outside = null, keepBig = KEEP_BIG } = {}) {
   const inside = boundsData ? insideAreas(boundsData, margin) : () => true;
+  return splitPly(src, dst, (off) => {
+    // Scales are stored as logs; without them (plain point clouds) size can't be judged.
+    const bigLog = keepBig > 0 && ['scale_0', 'scale_1', 'scale_2'].every((k) => k in off) ? Math.log(keepBig) : null;
+    return (c, o) => inside(c.readFloatLE(o + off.x), c.readFloatLE(o + off.y), c.readFloatLE(o + off.z))
+      || (bigLog != null && Math.max(c.readFloatLE(o + off.scale_0), c.readFloatLE(o + off.scale_1), c.readFloatLE(o + off.scale_2)) >= bigLog);
+  }, { outside });
+}
+
+/**
+ * Split splats in two: the ones to keep, and the rest in a file of their own (or dropped).
+ * @param {string|string[]} src input .ply (several: same layout)
+ * @param {string} dst where the kept ones go (may be one of the inputs)
+ * @param {(off: object) => (chunk: Buffer, offset: number) => boolean} keepOf given the byte offsets of a splat's
+ *   properties, says whether to keep the splat at an offset
+ * @param {{outside?: string|null}} [o] where the rest goes (may be one of the inputs)
+ * @returns {{kept:number, removed:number}}
+ */
+export function splitPly(src, dst, keepOf, { outside = null } = {}) {
   const files = openAll(Array.isArray(src) ? src : [src]);
   const { header, stride, off } = files[0];
-  // Scales are stored as logs; without them (plain point clouds) size can't be judged.
-  const bigLog = keepBig > 0 && ['scale_0', 'scale_1', 'scale_2'].every((k) => k in off) ? Math.log(keepBig) : null;
   let kept = 0, total = 0;
   try {
+    const keep = keepOf(off);
     for (const f of files) f.keep = new Uint8Array(f.count);
     eachSplat(files, (c, o, fi, i) => {
       total++;
-      let k = inside(c.readFloatLE(o + off.x), c.readFloatLE(o + off.y), c.readFloatLE(o + off.z));
-      if (!k && bigLog != null) k = Math.max(c.readFloatLE(o + off.scale_0), c.readFloatLE(o + off.scale_1), c.readFloatLE(o + off.scale_2)) >= bigLog;
-      if (k) {
+      if (keep(c, o)) {
         files[fi].keep[i] = 1;
         kept++;
       }

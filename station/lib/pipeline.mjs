@@ -240,6 +240,7 @@ export async function processJob(job, ctx) {
   ctx.stage('finish', 0);
   const lib = libraryFolder(cfg, job);
   const finalPly = join(lib, 'scene.ply');
+  rmSync(join(lib, 'scene.specks.ply'), { force: true }); // cleared from the last run's splat
   // Crop to the scan area marked on the phone (only possible when the splat is in the AR frame).
   let crop = null;
   // Scan areas in the splat's coordinates: the capture's own, or every merged phone's, moved into

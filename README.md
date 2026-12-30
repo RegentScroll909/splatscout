@@ -60,6 +60,11 @@ building interiors well enough to make **clean Gaussian splats**. While you scan
   a minute spent going back for missed spots, ends the pass as partly done and says so, rather than sending you
   round again. The grade's *Capture plan* part replays every photo through the same rule, so a scan without its
   overhead or low lap says which and can't be an A.
+- **Notices surfaces photographed only from the side.** Three slanted angles fill the coverage map, but the splat then
+  comes apart from the front, blurry and see-through, shiny surfaces most of all: a polished kitchen island did, in a
+  scan graded 98. Walls and panels with no photo within 50° of straight on stay red, the "Fill the gaps" pass puts you
+  in front of them, and the grade's list says how many m² are left (from 0.5 m²; the score itself doesn't change).
+  Floors, ceilings and anything over 2.5 m up are left out (`app/js/core/facing.js`).
 - **Points you at what's missing** with an AR beacon and the centre arrow, and shows a live floor-plan map
   with the scan area and the path.
 - **Grades the capture (A–F) before you leave the room**, with concrete fixes ("23% of surfaces were seen
@@ -279,6 +284,16 @@ drag the outline's corners or change the margin, then press Apply, whose label s
 the crop off*, *Apply the new outline*; *Applied* when nothing has changed). It takes a few seconds, nothing is
 trained again, and the camera stays where it was. What's removed is mostly faint specks beyond the walls, so from inside the room a crop can look like
 it did nothing: zoom out, or press *Show only what's removed* to see exactly what it took out.
+
+**✨ Clear specks** in the viewer clears the faint dark hairlines and smudges that hang in the air; press it again to put
+them back. They come from the phone's exposure drifting between photos: Brush can only make one photo darker than the
+next by hanging black sheets of 3–6% opacity in front of the cameras, like tinted glass, and from anywhere else those
+are seen edge-on. A splat goes only when it's faint, black and paper-thin (or a thread), at least 20 of COLMAP's sight
+lines from photos to the points they saw (10 for a thread) pass through where it is, and none of those points is near
+it (`station/lib/specks.mjs`). Nothing is trained again, and what's cleared is kept beside the splat
+(`scene.specks.ply`). It needs a scan with AR positions whose job is still on this PC. On the kitchen scan of December
+2026 it cleared 2,798 of 1.36 million splats in about 6 s. Compared with 12 of its photos the picture is a little
+brighter and its structure the same within 0.3% (contrast and edges, 0.666 against 0.669).
 
 **Start it:** double-click **`start-station.cmd`** (or run `node station/station.mjs`), then open
 **http://localhost:8787**. The dashboard shows captures ready to process, the queue, a progress bar for each stage,

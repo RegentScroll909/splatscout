@@ -79,6 +79,7 @@
     <button id="flip" title="Turn the scene upside down if it loads inverted">⇅ Flip up</button>
     <button id="home" title="Back to the first photo's viewpoint">⌂ Start view</button>
     <button id="cropBtn" title="See or change how the splat is cropped to the scan area" hidden>⬚ Crop</button>
+    <button id="specksBtn" title="Clear the faint dark specks and hairlines hanging in the air, or put them back" hidden>✨ Clear specks</button>
     <button id="shareBtn" title="Put this splat on the club's GitHub Pages site and get a link anyone can open" hidden>⤴ Share</button>
     <a class="b" id="dl" download>⬇ .ply</a>
     <a class="b" href="https://superspl.at/editor" target="_blank" rel="noopener" title="Open SuperSplat, then drag the .ply onto it to clean up floaters">✂ Edit in SuperSplat</a>
@@ -847,7 +848,7 @@
     $('cropBtn').onclick = () => ($('crop').classList.contains('shown') ? closeCrop() : openCrop());
     $('cropPeek').onclick = () => peek(shown === ply);
     $('cropApply').onclick = async () => {
-      if (!crop.st || crop.busy) return;
+      if (!crop.st || crop.busy || specks.busy) return;
       crop.busy = true;
       $('cropApply').disabled = true;
       $('cropMsg').textContent = 'Cropping…';
@@ -866,6 +867,7 @@
         const fresh = await fetch(`/api/crop?ply=${encodeURIComponent(ply)}`).then((x) => x.json());
         if (!fresh.error) crop.st = { ...fresh, map: crop.st.map };
         await checkPeek();
+        await loadSpecks();
         // What's removed is mostly faint specks beyond the walls: say so, or it looks like nothing happened.
         $('cropMsg').textContent = r.removed
           ? `Done. From inside the room little may change: what's left out is mostly faint specks beyond the walls. Zoom out, or show only what's removed.`
@@ -880,6 +882,50 @@
     };
     // Only splats in the library can be re-cropped (job previews are still training).
     $('cropBtn').hidden = !(ply && ply.startsWith('/files/library/'));
+
+    // ------------------------------------------------------------------ dark specks
+    // Faint black splats in air the photos show is empty (station/lib/specks.mjs): one press clears them, the next
+    // puts them back. Nothing is trained again.
+    const specks = { st: null, busy: false };
+    function showSpecks() {
+      const st = specks.st, b = $('specksBtn');
+      b.hidden = !st || (!!st.why && !st.on);
+      if (!st) return;
+      b.disabled = specks.busy;
+      b.textContent = specks.busy ? '✨ Working…' : st.on ? `✨ Specks: ${fmtN(st.removed)} cleared` : '✨ Clear specks';
+      b.title = st.on ? 'Put the cleared specks back' : 'Clear the faint dark specks and hairlines hanging in the air (you can put them back)';
+      b.classList.toggle('on', st.on);
+    }
+    async function loadSpecks() {
+      try {
+        const j = await fetch(`/api/specks?ply=${encodeURIComponent(ply)}`).then((x) => x.json());
+        specks.st = j.error ? null : j;
+      } catch {} // a SplatStation started before this existed
+      showSpecks();
+    }
+    $('specksBtn').onclick = async () => {
+      if (specks.busy || crop.busy) return;
+      const on = !specks.st.on;
+      specks.busy = crop.busy = true;
+      showSpecks();
+      toast(on ? 'Finding specks in the empty air…' : 'Putting the specks back…', 0);
+      try {
+        const r = await fetch('/api/specks', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ ply, on }) }).then((x) => x.json());
+        if (r.error) throw new Error(r.error);
+        shown = ply;
+        $('cropPeek').textContent = 'Show only what’s removed';
+        $('cropPeek').classList.remove('on');
+        await reload(true);
+        toast(!on ? 'The specks are back' : r.removed ? `Cleared ${fmtN(r.removed)} specks. Press again to put them back.` : 'No specks found', 5000);
+      } catch (e) {
+        toast('Could not change the specks: ' + e.message, 6000);
+      } finally {
+        specks.busy = crop.busy = false;
+        await loadSpecks();
+        if (crop.st && $('crop').classList.contains('shown')) openCrop();
+      }
+    };
+    if (!$('cropBtn').hidden) loadSpecks();
 
     // ------------------------------------------------------------------ share on the club site
     // A lighter copy of the splat goes on the club's GitHub Pages site (SplatStation commits and pushes it), with a
