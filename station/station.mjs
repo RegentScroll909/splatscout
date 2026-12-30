@@ -18,6 +18,8 @@ import { PhoneImporter } from './lib/adb.mjs';
 import { readZipText } from './lib/zipread.mjs';
 import { walkInputs, walkMapFor } from './lib/walkmap.mjs';
 import { cropPly, topDown, CROP_MARGIN } from './lib/crop.mjs';
+import { clearSpecks } from './lib/specks.mjs';
+import { isModel } from './lib/colmapmodel.mjs';
 import * as crowd from './lib/crowd.mjs';
 import { handleClub, isLocal, buildings as asuBuildings } from './lib/clubapi.mjs';
 import { campusData, saveFloors, saveSize, setSince, publishSummary, savePublished, loadPublished } from './lib/campus.mjs';
@@ -474,6 +476,24 @@ function cropState(folder) {
   };
 }
 
+/** A library splat's dark specks: whether they're cleared, and the camera solve that says where the air is empty. */
+function speckState(folder, info) {
+  const job = jobs.find((j) => j.id === info.jobId);
+  const model = job && join(job.dir, 'train', 'sparse', '0');
+  // The rule is in metres, so the splat has to be in the phone's AR coordinates.
+  const metric = /^(ar-poses|sfm-ar)$/.test((info.colmap && info.colmap.mode) || '');
+  const why = !metric ? 'This splat has no real-world scale (it was made without AR positions), so specks can\'t be told apart.'
+    : !model || !isModel(model) ? 'This scan\'s job is no longer on this PC, and its camera solve is what shows where the air is empty.' : null;
+  return { on: !!(info.specks && info.specks.on), removed: (info.specks && info.specks.removed) || 0, model, why, file: join(folder, 'scene.specks.ply') };
+}
+
+/** The splat in a library folder changed: its counts and size in info.json. */
+function saveSplatInfo(file, info, splats) {
+  if (info.training) info.training.splats = splats;
+  info.sizeMB = +(statSync(file).size / 1048576).toFixed(1);
+  writeFileSync(join(dirname(file), 'info.json'), JSON.stringify(info, null, 2));
+}
+
 /** Top-down picture of the whole splat around its outline(s), cached until the files change. */
 function cropMap(st) {
   const key = st.sources.map((f) => `${f}:${statSync(f).size}:${statSync(f).mtimeMs}`).join('|');
@@ -785,10 +805,59 @@ const server = createServer(async (req, res) => {
         const info = st.info;
         const keep = areas.map((a) => ({ poly: a.poly.map(([x, z]) => [+x.toFixed(3), +z.toFixed(3)]), floorY: a.floorY, top: a.top ?? null }));
         info.crop = { ...(b.on ? { removed: r.removed } : { off: true }), margin, areas: keep, uncropped: info.crop && info.crop.uncropped };
-        if (info.training) info.training.splats = r.kept;
-        info.sizeMB = +(statSync(file).size / 1048576).toFixed(1);
-        writeFileSync(join(dirname(file), 'info.json'), JSON.stringify(info, null, 2));
-        return sendJson(res, { ok: true, kept: r.kept, removed: r.removed });
+        saveSplatInfo(file, info, r.kept);
+        // Splats the new crop let back in can be specks too. (Cropped from the job's whole splat again, all of them.)
+        const sp = speckState(dirname(file), info);
+        if (sp.on) {
+          if (!st.sources.includes(file)) rmSync(sp.file, { force: true });
+          if (!sp.why) {
+            const c = await clearSpecks(file, sp.file, sp.model);
+            info.specks = { on: true, removed: c.removed };
+            saveSplatInfo(file, info, c.kept);
+          } else if (!existsSync(sp.file)) {
+            delete info.specks;
+            saveSplatInfo(file, info, r.kept);
+          }
+        }
+        return sendJson(res, { ok: true, kept: info.training ? info.training.splats : r.kept, removed: r.removed });
+      } catch (e) {
+        return sendJson(res, { error: String(e.message || e) }, 500);
+      } finally {
+        cropBusy = false;
+      }
+    }
+    if (path === '/api/specks') {
+      // A library splat's dark specks (specks.mjs): GET says whether they're cleared, POST {ply, on} clears them or
+      // puts them back.
+      const b = req.method === 'POST' ? await readBody(req) : null;
+      const ply = (b ? b.ply : url.searchParams.get('ply')) || '';
+      const file = ply.startsWith('/files/library/') && under(cfg.dirs.library, ply.slice('/files/library/'.length));
+      if (!file || basename(file) !== 'scene.ply' || !existsSync(file)) return sendJson(res, { error: 'Only splats in the library can be cleared of specks.' }, 404);
+      const crop = cropState(dirname(file)), info = crop.info, st = speckState(dirname(file), info);
+      if (!b) return sendJson(res, { on: st.on, removed: st.removed, why: st.why });
+      if (cropBusy) return sendJson(res, { error: 'This or another splat is still being changed.' }, 409);
+      if (b.on && st.why) return sendJson(res, { error: st.why }, 422);
+      cropBusy = true;
+      try {
+        let kept;
+        if (b.on) {
+          const r = await clearSpecks(file, st.file, st.model);
+          kept = r.kept;
+          info.specks = { on: true, removed: r.removed };
+        } else if (existsSync(st.file)) {
+          // Back in, under the crop as it is now (it may have changed since they were cleared).
+          const outside = join(dirname(file), 'scene.outside.ply'), on = crop.public.on;
+          const r = cropPly([file, st.file, ...(existsSync(outside) ? [outside] : [])], file, on ? crop.areas : null, crop.public.margin, { outside });
+          rmSync(st.file, { force: true });
+          kept = r.kept;
+          if (on) info.crop.removed = r.removed;
+          delete info.specks;
+        } else {
+          kept = info.training && info.training.splats;
+          delete info.specks;
+        }
+        saveSplatInfo(file, info, kept);
+        return sendJson(res, { ok: true, on: !!b.on, kept, removed: info.specks ? info.specks.removed : 0 });
       } catch (e) {
         return sendJson(res, { error: String(e.message || e) }, 500);
       } finally {
